@@ -6,6 +6,7 @@ fn main() {
         "Cargo.toml",
         "tools/batches.py",
         "assets/neolinks-icon.png",
+        "assets/neolinks.ico",
         "assets/neolinks-wordmark.png",
         "THIRD_PARTY_NOTICES.txt",
     ] {

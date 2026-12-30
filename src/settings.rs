@@ -22,6 +22,8 @@ const DARK: usize = 3;
 const ABOUT: usize = 4;
 const INFO: usize = 5;
 const UPDATE: usize = 7;
+const REGISTER_OPEN_WITH: usize = 8;
+const DEFAULT_APPS: usize = 9;
 const ANDROID_URL: &str = "https://neolinks.top/#download";
 
 /// User's appearance choice. `System` follows the Windows app color mode;
@@ -66,6 +68,8 @@ pub enum Command {
     About,
     Update,
     Info,
+    RegisterOpenWith,
+    DefaultApps,
 }
 
 fn preference_dir() -> Option<PathBuf> {
@@ -280,6 +284,7 @@ pub unsafe fn popup(
     lang: usize,
     preference: ThemePreference,
     info_available: bool,
+    open_with_registered: bool,
 ) -> Option<Command> {
     let menu = CreatePopupMenu().ok()?;
     let sub = match CreatePopupMenu() {
@@ -316,6 +321,28 @@ pub unsafe fn popup(
             MF_STRING | check(ThemePreference::Dark),
             DARK,
             &HSTRING::from(strings::DARK_THEME[lang]),
+        )
+    })
+    .and_then(|_| AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null()))
+    .and_then(|_| {
+        let checked = if open_with_registered {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        AppendMenuW(
+            sub,
+            MF_STRING | checked,
+            REGISTER_OPEN_WITH,
+            &HSTRING::from(strings::REGISTER_OPEN_WITH[lang]),
+        )
+    })
+    .and_then(|_| {
+        AppendMenuW(
+            sub,
+            MF_STRING,
+            DEFAULT_APPS,
+            &HSTRING::from(strings::DEFAULT_APPS[lang]),
         )
     });
     let info_added = !info_available
@@ -371,6 +398,8 @@ pub unsafe fn popup(
         ABOUT => Some(Command::About),
         UPDATE => Some(Command::Update),
         INFO => Some(Command::Info),
+        REGISTER_OPEN_WITH => Some(Command::RegisterOpenWith),
+        DEFAULT_APPS => Some(Command::DefaultApps),
         _ => None,
     }
 }

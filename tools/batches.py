@@ -111,4 +111,10 @@ WINDOWS_BATCHES = [
     ('HEIF 图片', 'gallery_fmt_heif', 'HEIF image'),
     ('TIFF 图片', 'gallery_fmt_tiff', 'TIFF image'),
     ('BMP 图片', 'gallery_fmt_bmp', 'BMP image'),
+    ('系统「打开方式」关联', 'register_open_with', 'System "Open with" association'),
+    ('已移除 NeoLinks 的「打开方式」关联', 'open_with_removed', 'Removed NeoLinks from Open with'),
+    ('设为默认看图应用…', 'default_apps', 'Set as default photo app…'),
+    ('已加入系统「打开方式」列表', 'open_with_registered', 'Added to the system Open with list'),
+    ('写入系统「打开方式」失败，请检查权限', 'open_with_failed', 'Could not update Open with settings'),
+    ('已为你打开系统「默认应用」设置，请在列表中选择 NeoLinks', 'default_apps_hint', 'Default Apps settings opened. Choose NeoLinks in the list.'),
 ]

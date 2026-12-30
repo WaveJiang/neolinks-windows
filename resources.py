@@ -18,16 +18,27 @@ with (out / "strings.rs").open("w", encoding="utf-8") as f:
         values = json.dumps([zh, en], ensure_ascii=False)
         f.write(f"pub const {key.upper()}: [&str; 2] = {values};\n")
 
-# ICO accepts the original PNG payload. Only wrap it in a directory entry.
-png = (root / "assets/neolinks-icon.png").read_bytes()
-w, h = struct.unpack_from(">II", png, 16)
-assert 0 < w <= 256 and 0 < h <= 256
-ico = struct.pack("<HHHBBBBHHII", 0, 1, 1, w % 256, h % 256, 0, 0, 1, 32, len(png), 22)
-(out / "viewer.ico").write_bytes(ico + png)
+# Multi-resolution ICO (16..256) so taskbar, Alt+Tab and Explorer get sharp icons.
+ico = (root / "assets/neolinks.ico").read_bytes()
+assert ico[:4] == b"\x00\x00\x01\x00"
+count = struct.unpack_from("<H", ico, 4)[0]
+assert count >= 6 and len(ico) >= 6 + 16 * count
+(out / "viewer.ico").write_bytes(ico)
 (out / "notices.txt").write_bytes((root / "THIRD_PARTY_NOTICES.txt").read_bytes())
 (out / "viewer.manifest").write_text('''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency>
+  <application>
+    <windowsSettings>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+    </windowsSettings>
+  </application>
+  <compatibility>
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
 </assembly>
 ''', encoding="utf-8")
 version = re.search(r'^version = "(\d+\.\d+\.\d+)"$', (root / "Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)

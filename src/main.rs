@@ -15,6 +15,7 @@ mod paint;
 mod photos;
 mod playback;
 mod settings;
+mod shell_integration;
 mod update;
 mod view;
 mod viewer_menu;
@@ -2206,7 +2207,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 };
                 let _ = ClientToScreen(hwnd, &mut pt);
             }
-            match settings::popup(hwnd, pt, lang, preference, info_available) {
+            let open_with = shell_integration::is_open_with_registered();
+            match settings::popup(hwnd, pt, lang, preference, info_available, open_with) {
                 Some(settings::Command::Theme(preference)) => {
                     cell.borrow_mut().m.set_theme_preference(hwnd, preference)
                 }
@@ -2217,6 +2219,31 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 Some(settings::Command::Update) => update::check(hwnd, cell),
                 Some(settings::Command::Info) => cell.borrow_mut().toggle_info(),
+                Some(settings::Command::RegisterOpenWith) => {
+                    let notice = if open_with {
+                        match shell_integration::unregister_open_with() {
+                            Ok(()) => strings::OPEN_WITH_REMOVED[lang],
+                            Err(_) => strings::OPEN_WITH_FAILED[lang],
+                        }
+                    } else {
+                        match shell_integration::register_open_with() {
+                            Ok(()) => strings::OPEN_WITH_REGISTERED[lang],
+                            Err(_) => strings::OPEN_WITH_FAILED[lang],
+                        }
+                    };
+                    let mut app = cell.borrow_mut();
+                    app.m.file_notice = Some(notice);
+                    let _ = SetTimer(Some(hwnd), FILE_NOTICE, 2400, None);
+                    redraw(hwnd);
+                }
+                Some(settings::Command::DefaultApps) => {
+                    if let Some(notice) = shell_integration::open_default_app_settings(hwnd, lang) {
+                        let mut app = cell.borrow_mut();
+                        app.m.file_notice = Some(notice);
+                        let _ = SetTimer(Some(hwnd), FILE_NOTICE, 3600, None);
+                        redraw(hwnd);
+                    }
+                }
                 None => {}
             }
             return LRESULT(0);
@@ -2334,6 +2361,9 @@ unsafe fn run() -> Result<()> {
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(w!(
+            "WaveJiang.NeoLinks.Windows"
+        ));
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok();
         let initialized = init.is_ok();
         if let Err(e) = init.and_then(|_| run()) {
