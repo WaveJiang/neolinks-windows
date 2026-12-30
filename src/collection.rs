@@ -17,6 +17,7 @@ use windows::{
     core::HSTRING,
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
+        System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
         UI::{
             Shell::StrCmpLogicalW,
             WindowsAndMessaging::{PostMessageW, WM_APP},
@@ -81,6 +82,8 @@ impl Library {
         let preferred_worker = preferred.clone();
         let handle = hwnd.0 as usize;
         thread::spawn(move || {
+            // Folder scanning probes optional WIC codecs (RAW/JXL) on this thread.
+            let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
             while let Ok((id, job)) = requests.recv() {
                 let current = || epoch.load(Ordering::Acquire) == id;
                 if !current() {
@@ -113,6 +116,9 @@ impl Library {
                         }
                     }
                 }
+            }
+            if initialized {
+                unsafe { CoUninitialize() };
             }
         });
         Self {

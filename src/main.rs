@@ -213,6 +213,8 @@ struct Model {
     live_badge_elapsed: f32,
     live_badge_start: Option<Instant>,
     error: bool,
+    decode_error: Option<photos::DecodeError>,
+    preview_only: bool,
     loading: bool,
     slow: bool,
     file_notice: Option<&'static str>,
@@ -359,7 +361,22 @@ impl Model {
         self.info.on_reply(id, document)
     }
     fn image_ready(&self) -> bool {
-        !self.error && self.shown == Some(self.generation) && self.pixels.is_some()
+        !self.preview_only
+            && !self.error
+            && self.shown == Some(self.generation)
+            && self.pixels.is_some()
+    }
+    fn error_text(&self) -> (&'static str, &'static str) {
+        use crate::strings::*;
+        match self.decode_error {
+            Some(photos::DecodeError::MissingCodec) => {
+                (ERROR_CODEC[self.lang], ERROR_CODEC_HINT[self.lang])
+            }
+            Some(photos::DecodeError::TooLarge) => {
+                (ERROR_SIZE[self.lang], ERROR_SIZE_HINT[self.lang])
+            }
+            _ => (ERROR[self.lang], RETRY[self.lang]),
+        }
     }
     unsafe fn post_photo_menu(&mut self, hwnd: HWND, point: POINT, above: bool) {
         self.clear_tip(hwnd);
@@ -1221,6 +1238,8 @@ impl App {
             m.loading = false;
             m.slow = false;
             m.error = false;
+            m.decode_error = None;
+            m.preview_only = false;
             m.index = 0;
             m.displayed_caption = None;
             m.file_notice = Some(notice);
@@ -1339,6 +1358,8 @@ impl App {
         m.file_notice = None;
         m.loading = true;
         m.error = false;
+        m.decode_error = None;
+        m.preview_only = false;
         m.recompute_viewport();
         m.slow = false;
         m.photo = PhotoGesture::default();
@@ -1372,7 +1393,7 @@ impl App {
             id: m.generation,
             path,
         }) {
-            self.display(None);
+            self.display(Err(photos::DecodeError::Corrupt));
         }
         redraw(self.hwnd);
         self.m.follow_film(follow);
@@ -1472,12 +1493,37 @@ impl App {
             .prefetch(m.generation, photos::neighbors(&m.files, m.index));
     }
 
-    unsafe fn display(&mut self, pixels: Option<Arc<photos::Pixels>>) {
+    unsafe fn handle_preview(&mut self, pixels: Arc<photos::Pixels>) {
+        let m = &mut self.m;
+        if !m.loading || m.error || m.files.get(m.index).is_none() {
+            return;
+        }
+        m.preview_only = true;
+        m.decode_error = None;
+        m.pixels = Some(pixels);
+        m.shown = Some(m.generation);
+        m.image_serial += 1;
+        m.zoom_motion.cancel();
+        m.view = View::default();
+        m.resize(self.hwnd);
+        if let Some(p) = &m.pixels {
+            m.view.size = Point(p.w as f32, p.h as f32);
+        }
+        redraw(self.hwnd);
+    }
+
+    unsafe fn display(
+        &mut self,
+        pixels: std::result::Result<Arc<photos::Pixels>, photos::DecodeError>,
+    ) {
         let m = &mut self.m;
         let _ = KillTimer(Some(self.hwnd), SLOW);
         m.loading = false;
         m.slow = false;
-        m.error = pixels.is_none();
+        m.preview_only = false;
+        m.decode_error = pixels.as_ref().err().copied();
+        m.error = pixels.is_err();
+        let pixels = pixels.ok();
         m.shown = pixels.as_ref().map(|_| m.generation);
         m.pixels = pixels;
         m.active_stamp = if m.pixels.is_some() {
@@ -1864,7 +1910,7 @@ impl App {
                         SetTimer(Some(hwnd), NOTICE, 3000, None);
                         redraw(hwnd);
                     } else if m.pixels.is_some() {
-                        self.display(None);
+                        self.display(Err(photos::DecodeError::Corrupt));
                     }
                 }
             }
@@ -1887,6 +1933,7 @@ impl App {
                     redraw(hwnd);
                 }
                 Ok(Reply::Image(id, pixels)) if id == m.generation => self.display(pixels),
+                Ok(Reply::Preview(id, pixels)) if id == m.generation => self.handle_preview(pixels),
                 _ => {}
             },
             photos::thumbnails::READY => {
@@ -3070,6 +3117,35 @@ mod tests {
             m.mouse = Point(400., 564.);
             assert_eq!(m.hover(), None);
         }
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn progressive_preview_is_visible_but_not_treated_as_full_image_ready() {
+        let mut m = Model::default();
+        m.files = vec![PathBuf::from("big.jpg")];
+        m.generation = 7;
+        m.loading = true;
+        m.pixels = Some(Arc::new(photos::Pixels {
+            w: 2048,
+            h: 1365,
+            data: Vec::new(),
+        }));
+        m.shown = Some(7);
+        m.preview_only = true;
+        assert!(!m.image_ready());
+        assert_eq!(
+            m.error_text(),
+            (crate::strings::ERROR[m.lang], crate::strings::RETRY[m.lang])
+        );
+        m.preview_only = false;
+        m.loading = false;
+        assert!(m.image_ready());
+        m.error = true;
+        m.decode_error = Some(photos::DecodeError::MissingCodec);
+        assert_eq!(m.error_text().0, crate::strings::ERROR_CODEC[m.lang]);
+        m.decode_error = Some(photos::DecodeError::TooLarge);
+        assert_eq!(m.error_text().0, crate::strings::ERROR_SIZE[m.lang]);
     }
 
     #[test]

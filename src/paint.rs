@@ -1725,8 +1725,9 @@ impl Painter {
         let lang = m.lang;
         let b = l.start();
         if m.error {
-            self.text(ERROR[lang], x, y - 48., content_width, TITLE, p.ink);
-            self.text(RETRY[lang], x, y - 2., content_width, NORMAL, p.muted);
+            let (title, body) = m.error_text();
+            self.text(title, x, y - 48., content_width, TITLE, p.ink);
+            self.text(body, x, y - 2., content_width, NORMAL, p.muted);
         } else {
             // A flat horizontal lockup from the existing NeoLinks brand assets.
             let scale = ((content_width - 48.) / 326.).clamp(0.5, 1.);
@@ -2056,12 +2057,17 @@ impl Painter {
         if self.rt.GetPixelSize() != size {
             self.rt.Resize(&size)?;
         }
-        if self.image.as_ref().map(|p| p.0) != m.shown {
-            self.image = None;
-            self.video = None;
-            self.mip_bitmaps.clear();
-            self.mip_requested = false;
-            self.mip_token = m.shown.unwrap_or(0);
+        // Progressive previews and full images can share `m.shown` within one
+        // generation, so also recreate the texture when pixel dimensions differ.
+        let bitmap_mismatch = match (&self.image, &m.pixels) {
+            (Some((_, bmp)), Some(p)) => {
+                bmp.GetPixelSize().width != p.w || bmp.GetPixelSize().height != p.h
+            }
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        self.mip_token = m.image_serial;
+        if self.image.as_ref().map(|p| p.0) != m.shown || bitmap_mismatch {
             if let (Some(id), Some(p)) = (m.shown, &m.pixels) {
                 let properties = D2D1_BITMAP_PROPERTIES {
                     pixelFormat: D2D1_PIXEL_FORMAT {
@@ -2099,7 +2105,7 @@ impl Painter {
             }
         }
         for (token, mips) in self.mip_worker.drain() {
-            if token != self.mip_token || m.shown != Some(token) || m.gif.animated {
+            if token != self.mip_token || m.gif.animated {
                 continue;
             }
             self.mip_bitmaps.clear();

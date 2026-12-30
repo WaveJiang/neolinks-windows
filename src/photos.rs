@@ -3,18 +3,19 @@ use crate::{
     strings::*,
 };
 use std::{
+    collections::HashMap,
     ffi::OsString,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{channel, Receiver, Sender},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
     },
     thread,
 };
 use windows::{
-    core::{w, Interface, Result, HSTRING, PCWSTR},
+    core::{w, Interface, Result, HRESULT, HSTRING, PCWSTR},
     Win32::{
         Foundation::*,
         Graphics::Imaging::*,
@@ -23,10 +24,22 @@ use windows::{
     },
 };
 
-const FORMATS: &str = "jpg;jpeg;jfif;png;bmp;gif;tiff;tif;ico;webp;heic;heif;avif";
+const CORE_FORMATS: &str = "jpg;jpeg;jfif;png;bmp;gif;tiff;tif;ico;webp;heic;heif;avif";
+/// Candidate formats that Windows can decode only when the matching WIC codec
+/// (e.g. Microsoft RAW Image Extension or a vendor codec, or JXL) is installed.
+const PROBE_FORMATS: &str = "dng;cr2;cr3;nef;nrw;arw;orf;rw2;pef;raf;srw;erf;jxl";
+const FORMATS: &str =
+    "jpg;jpeg;jfif;png;bmp;gif;tiff;tif;ico;webp;heic;heif;avif;dng;cr2;cr3;nef;nrw;arw;orf;rw2;pef;raf;srw;erf;jxl";
 const CACHE_BUDGET: usize = 256 * 1024 * 1024;
 const PREFETCH_LIMIT: u64 = (CACHE_BUDGET / 3) as u64;
+const PREVIEW_TRIGGER_EDGE: u32 = 4096;
+const PREVIEW_EDGE: u32 = 2048;
 pub const READY: u32 = WM_APP + 1;
+
+const HR_COMPONENT_NOT_FOUND: HRESULT = HRESULT(0x88982F50u32 as i32);
+const HR_UNKNOWN_IMAGE_FORMAT: HRESULT = HRESULT(0x88982F07u32 as i32);
+const HR_IMAGE_SIZE_OUT_OF_RANGE: HRESULT = HRESULT(0x88982F51u32 as i32);
+const HR_VALUE_OUT_OF_RANGE: HRESULT = HRESULT(0x88982F05u32 as i32);
 
 #[path = "thumbnails.rs"]
 pub mod thumbnails;
@@ -91,10 +104,98 @@ pub unsafe fn dropped(drop: HDROP) -> Vec<PathBuf> {
     paths
 }
 
+pub fn is_core_extension(ext: &str) -> bool {
+    CORE_FORMATS.split(';').any(|f| f.eq_ignore_ascii_case(ext))
+}
+
+pub fn is_probe_extension(ext: &str) -> bool {
+    PROBE_FORMATS
+        .split(';')
+        .any(|f| f.eq_ignore_ascii_case(ext))
+}
+
+/// `Some(true)` if a WIC decoder accepts the file header, `Some(false)` when no
+/// decoder claims it (cacheable per extension), `None` for transient or
+/// file-specific errors where callers should optimistically keep the file.
+unsafe fn probe_decodable(path: &Path) -> Option<bool> {
+    let f = factory().ok()?;
+    match f.CreateDecoderFromFilename(
+        &HSTRING::from(path.as_os_str()),
+        None,
+        GENERIC_READ,
+        WICDecodeMetadataCacheOnDemand,
+    ) {
+        Ok(decoder) => match decoder.GetFrame(0) {
+            Ok(_) => Some(true),
+            Err(e) if e.code() == HR_COMPONENT_NOT_FOUND || e.code() == HR_UNKNOWN_IMAGE_FORMAT => {
+                Some(false)
+            }
+            Err(_) => None,
+        },
+        Err(e) if e.code() == HR_COMPONENT_NOT_FOUND || e.code() == HR_UNKNOWN_IMAGE_FORMAT => {
+            Some(false)
+        }
+        Err(_) => None,
+    }
+}
+
+static PROBE_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+
+/// Core formats always pass on extension alone. RAW/JXL candidates are probed
+/// once per extension against installed WIC decoders; callers must run on a
+/// background thread with COM initialized (folder scanning / library worker).
 pub fn supported(p: &Path) -> bool {
-    p.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| FORMATS.split(';').any(|f| f.eq_ignore_ascii_case(e)))
+    let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if is_core_extension(ext) {
+        return true;
+    }
+    if !is_probe_extension(ext) {
+        return false;
+    }
+    let key = ext.to_ascii_lowercase();
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&known) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return known;
+    }
+    match unsafe { probe_decodable(p) } {
+        Some(verdict) => {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, verdict);
+            verdict
+        }
+        None => true,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    MissingCodec,
+    Corrupt,
+    TooLarge,
+}
+
+pub fn classify_error(code: HRESULT, path: &Path, size_limit: bool) -> DecodeError {
+    if size_limit || code == HR_IMAGE_SIZE_OUT_OF_RANGE || code == HR_VALUE_OUT_OF_RANGE {
+        return DecodeError::TooLarge;
+    }
+    if code == HR_COMPONENT_NOT_FOUND {
+        return DecodeError::MissingCodec;
+    }
+    // RAW/JXL candidates reporting UNKNOWNIMAGEFORMAT usually mean no codec
+    // recognized the container signature; for JPG/PNG etc. it is a corrupt file.
+    if code == HR_UNKNOWN_IMAGE_FORMAT
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(is_probe_extension)
+    {
+        return DecodeError::MissingCodec;
+    }
+    DecodeError::Corrupt
 }
 
 pub fn neighbors(files: &[PathBuf], index: usize) -> Vec<PathBuf> {
@@ -227,31 +328,8 @@ unsafe fn to_srgb_pbgra(
     WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &native)
 }
 
-unsafe fn decode(path: &Path, max_bytes: Option<u64>) -> Result<Pixels> {
-    let f = factory()?;
-    let decoder = f.CreateDecoderFromFilename(
-        &HSTRING::from(path.as_os_str()),
-        None,
-        GENERIC_READ,
-        WICDecodeMetadataCacheOnDemand,
-    )?;
-    let frame = decoder.GetFrame(0)?;
-    let (mut w, mut h) = (0, 0);
-    frame.GetSize(&mut w, &mut h)?;
-    let gif_size = crate::gif::dimensions(&decoder);
-    if let Some(size) = gif_size {
-        (w, h) = size;
-    }
-    if w == 0 || h == 0 || w.max(h) > 16384 || u64::from(w) * u64::from(h) > 100_000_000 {
-        return Err(E_INVALIDARG.into());
-    }
-    if max_bytes.is_some_and(|limit| u64::from(w) * u64::from(h) * 4 > limit) {
-        return Err(E_INVALIDARG.into());
-    }
-    if let Some(size) = gif_size {
-        return crate::gif::cover(&frame, size);
-    }
-    let transform = match orientation(&frame) {
+fn wic_transform(exif: u16) -> WICBitmapTransformOptions {
+    match exif {
         2 => WICBitmapTransformFlipHorizontal,
         3 => WICBitmapTransformRotate180,
         4 => WICBitmapTransformFlipVertical,
@@ -264,7 +342,54 @@ unsafe fn decode(path: &Path, max_bytes: Option<u64>) -> Result<Pixels> {
         ),
         8 => WICBitmapTransformRotate270,
         _ => WICBitmapTransformRotate0,
-    };
+    }
+}
+
+unsafe fn open_first_frame(
+    f: &IWICImagingFactory,
+    path: &Path,
+) -> Result<(IWICBitmapDecoder, IWICBitmapFrameDecode, u32, u32)> {
+    let decoder = f.CreateDecoderFromFilename(
+        &HSTRING::from(path.as_os_str()),
+        None,
+        GENERIC_READ,
+        WICDecodeMetadataCacheOnDemand,
+    )?;
+    let frame = decoder.GetFrame(0)?;
+    let (mut w, mut h) = (0, 0);
+    frame.GetSize(&mut w, &mut h)?;
+    Ok((decoder, frame, w, h))
+}
+
+unsafe fn decode(path: &Path, max_bytes: Option<u64>) -> std::result::Result<Pixels, DecodeError> {
+    decode_inner(path, max_bytes).map_err(|e| classify_error(e.code(), path, false))?
+}
+
+unsafe fn decode_inner(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Result<std::result::Result<Pixels, DecodeError>> {
+    let f = factory()?;
+    let (decoder, frame, mut w, mut h) = open_first_frame(&f, path)?;
+    let gif_size = crate::gif::dimensions(&decoder);
+    if let Some(size) = gif_size {
+        (w, h) = size;
+    }
+    if w == 0 || h == 0 {
+        return Ok(Err(DecodeError::Corrupt));
+    }
+    if w.max(h) > 16384 || u64::from(w) * u64::from(h) > 100_000_000 {
+        return Ok(Err(DecodeError::TooLarge));
+    }
+    if max_bytes.is_some_and(|limit| u64::from(w) * u64::from(h) * 4 > limit) {
+        return Ok(Err(DecodeError::TooLarge));
+    }
+    if let Some(size) = gif_size {
+        return Ok(
+            crate::gif::cover(&frame, size).map_err(|e| classify_error(e.code(), path, false))
+        );
+    }
+    let transform = wic_transform(orientation(&frame));
     let mut source = to_srgb_pbgra(&f, &frame)?;
     if transform != WICBitmapTransformRotate0 {
         let rot = f.CreateBitmapFlipRotator()?;
@@ -274,7 +399,78 @@ unsafe fn decode(path: &Path, max_bytes: Option<u64>) -> Result<Pixels> {
     }
     let mut data = vec![0; (w * h * 4) as usize];
     source.CopyPixels(std::ptr::null(), w * 4, &mut data)?;
-    Ok(Pixels { w, h, data })
+    Ok(Ok(Pixels { w, h, data }))
+}
+
+/// Pure target dimensions for a screen-size progressive preview: `None` unless
+/// the oriented image exceeds `trigger_edge`. Never upscales.
+fn preview_dims(w: u32, h: u32, trigger_edge: u32, target_edge: u32) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 || w.max(h) <= trigger_edge {
+        return None;
+    }
+    if w >= h {
+        let th = ((u64::from(h) * u64::from(target_edge) + u64::from(w) / 2) / u64::from(w)).max(1);
+        Some((target_edge, th as u32))
+    } else {
+        let tw = ((u64::from(w) * u64::from(target_edge) + u64::from(h) / 2) / u64::from(h)).max(1);
+        Some((tw as u32, target_edge))
+    }
+}
+
+/// Fast scaled preview for very large stills (non-GIF). Uses WIC scaling before
+/// EXIF rotation, matching thumbnail ordering for speed.
+unsafe fn decode_preview(
+    path: &Path,
+    target_edge: u32,
+) -> std::result::Result<Option<Pixels>, DecodeError> {
+    decode_preview_inner(path, PREVIEW_TRIGGER_EDGE, target_edge)
+        .map_err(|e| classify_error(e.code(), path, false))?
+}
+
+unsafe fn decode_preview_inner(
+    path: &Path,
+    trigger_edge: u32,
+    target_edge: u32,
+) -> Result<std::result::Result<Option<Pixels>, DecodeError>> {
+    let f = factory()?;
+    let (decoder, frame, w, h) = open_first_frame(&f, path)?;
+    if crate::gif::dimensions(&decoder).is_some() {
+        return Ok(Ok(None));
+    }
+    if w == 0 || h == 0 || w.max(h) > 16384 || u64::from(w) * u64::from(h) > 100_000_000 {
+        return Ok(Ok(None));
+    }
+    let exif = orientation(&frame);
+    let transform = wic_transform(exif);
+    let (ow, oh) = if matches!(exif, 5..=8) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let Some((tw, th)) = preview_dims(ow, oh, trigger_edge, target_edge) else {
+        return Ok(Ok(None));
+    };
+    let swaps = matches!(exif, 5..=8);
+    let (pre_w, pre_h) = if swaps { (th, tw) } else { (tw, th) };
+    let mut source = to_srgb_pbgra(&f, &frame)?;
+    if (pre_w, pre_h) != (w, h) {
+        let scaler = f.CreateBitmapScaler()?;
+        scaler.Initialize(
+            &source,
+            pre_w,
+            pre_h,
+            WICBitmapInterpolationModeHighQualityCubic,
+        )?;
+        source = scaler.cast()?;
+    }
+    if transform != WICBitmapTransformRotate0 {
+        let rot = f.CreateBitmapFlipRotator()?;
+        rot.Initialize(&source, transform)?;
+        source = rot.cast()?;
+    }
+    let mut data = vec![0; (tw * th * 4) as usize];
+    source.CopyPixels(std::ptr::null(), tw * 4, &mut data)?;
+    Ok(Ok(Some(Pixels { w: tw, h: th, data })))
 }
 
 pub struct Request {
@@ -282,7 +478,8 @@ pub struct Request {
     pub path: PathBuf,
 }
 pub enum Reply {
-    Image(u64, Option<Arc<Pixels>>),
+    Image(u64, std::result::Result<Arc<Pixels>, DecodeError>),
+    Preview(u64, Arc<Pixels>),
     Live(u64, crate::motion::Clip, crate::motion::VideoInfo),
 }
 
@@ -346,18 +543,18 @@ unsafe fn decode_for_current(
     id: u64,
     cache: &Arc<Mutex<ImageCache>>,
     latest: &Latest,
-) -> Option<Arc<Pixels>> {
-    let before = FileStamp::of(path).ok()?;
-    let pixels = Arc::new(decode(path, None).ok()?);
+) -> std::result::Result<Arc<Pixels>, DecodeError> {
+    let before = FileStamp::of(path).map_err(|_| DecodeError::Corrupt)?;
+    let pixels = Arc::new(decode(path, None)?);
     if !latest.is_current(id) {
-        return None;
+        return Err(DecodeError::Corrupt);
     }
     if let Ok(after) = FileStamp::of(path) {
         if after == before && latest.is_current(id) {
             cache_guard(cache).insert(path.to_path_buf(), after, pixels.clone());
         }
     }
-    Some(pixels)
+    Ok(pixels)
 }
 
 unsafe fn prefetch_one(path: &Path, id: u64, cache: &Arc<Mutex<ImageCache>>, latest: &Latest) {
@@ -469,16 +666,25 @@ pub fn worker(hwnd: HWND) -> Photos {
                     let mut guard = cache_guard(&cache);
                     guard.get(&job.path, stamp.as_ref())
                 };
+                if cached.is_none() {
+                    if let Ok(Some(preview)) = decode_preview(&job.path, PREVIEW_EDGE) {
+                        if latest.is_current(job.id)
+                            && !notify(&results, handle, Reply::Preview(job.id, Arc::new(preview)))
+                        {
+                            break;
+                        }
+                    }
+                }
                 let pixels = match cached {
-                    Some(pixels) => Some(pixels),
+                    Some(pixels) => Ok(pixels),
                     None => decode_for_current(&job.path, job.id, &cache, &latest),
                 };
                 if !latest.is_current(job.id) {
                     continue;
                 }
                 match pixels {
-                    Some(pixels) => {
-                        if !notify(&results, handle, Reply::Image(job.id, Some(pixels))) {
+                    Ok(pixels) => {
+                        if !notify(&results, handle, Reply::Image(job.id, Ok(pixels))) {
                             break;
                         }
                         if latest.is_current(job.id) {
@@ -488,8 +694,8 @@ pub fn worker(hwnd: HWND) -> Photos {
                             });
                         }
                     }
-                    None => {
-                        if !notify(&results, handle, Reply::Image(job.id, None)) {
+                    Err(err) => {
+                        if !notify(&results, handle, Reply::Image(job.id, Err(err))) {
                             break;
                         }
                     }
@@ -585,7 +791,7 @@ mod tests {
             CoUninitialize();
             let exact = exact.unwrap();
             assert_eq!((exact.w, exact.h), (1024, 968));
-            assert!(below.is_err());
+            assert!(matches!(below, Err(DecodeError::TooLarge)));
             assert!(current.is_ok());
         }
     }
@@ -614,6 +820,54 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
         let image = result.unwrap();
         assert_eq!((image.w, image.h), (968, 1024));
+    }
+
+    #[test]
+    fn decode_errors_classify_missing_codec_size_and_corrupt_files() {
+        assert_eq!(
+            classify_error(HR_COMPONENT_NOT_FOUND, Path::new("a.jpg"), false),
+            DecodeError::MissingCodec
+        );
+        assert_eq!(
+            classify_error(HR_UNKNOWN_IMAGE_FORMAT, Path::new("a.CR3"), false),
+            DecodeError::MissingCodec
+        );
+        assert_eq!(
+            classify_error(HR_UNKNOWN_IMAGE_FORMAT, Path::new("a.jpg"), false),
+            DecodeError::Corrupt
+        );
+        assert_eq!(
+            classify_error(HR_IMAGE_SIZE_OUT_OF_RANGE, Path::new("a.dng"), false),
+            DecodeError::TooLarge
+        );
+        assert_eq!(
+            classify_error(E_INVALIDARG, Path::new("a.jpg"), true),
+            DecodeError::TooLarge
+        );
+        assert_eq!(
+            classify_error(E_INVALIDARG, Path::new("a.jpg"), false),
+            DecodeError::Corrupt
+        );
+    }
+
+    #[test]
+    fn progressive_preview_targets_large_oriented_stills_only() {
+        assert_eq!(preview_dims(8192, 5461, 4096, 2048), Some((2048, 1365)));
+        assert_eq!(preview_dims(5461, 8192, 4096, 2048), Some((1365, 2048)));
+        assert_eq!(preview_dims(4000, 3000, 4096, 2048), None);
+        assert_eq!(preview_dims(0, 5000, 4096, 2048), None);
+        assert!(is_core_extension("JPG") && !is_probe_extension("jpg"));
+        assert!(is_probe_extension("dng") && is_probe_extension("jxl"));
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let path = Path::new("tests/fixtures/pattern.jpg");
+            let large = decode_preview_inner(path, 512, 256)
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            CoUninitialize();
+            assert_eq!((large.w, large.h), (256, 242));
+        }
     }
 
     #[test]
