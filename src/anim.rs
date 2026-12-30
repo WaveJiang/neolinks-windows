@@ -100,6 +100,11 @@ impl Default for PressFeedback {
 }
 
 impl PressFeedback {
+    pub fn settle(&mut self) {
+        self.value = 1.;
+        self.phase = PressPhase::Rest;
+    }
+
     pub fn value(&self) -> f32 {
         self.value
     }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod accessibility;
 mod anim;
 mod cache;
 mod caption;
@@ -120,6 +121,16 @@ impl Default for FadeAlpha {
 }
 
 impl FadeAlpha {
+    fn set_now(&mut self, target: f32) {
+        self.value = target;
+        self.from = target;
+        self.to = target;
+        self.started = None;
+    }
+    fn finish_now(&mut self) {
+        let target = self.to;
+        self.set_now(target);
+    }
     fn animate_to(&mut self, target: f32, now: Instant) {
         if (self.to - target).abs() < 0.0001
             && (self.started.is_some() || (self.value - target).abs() < 0.0001)
@@ -191,6 +202,10 @@ struct Model {
     theme: Theme,
     theme_pref: settings::ThemePreference,
     system_dark: bool,
+    high_contrast: bool,
+    hc_palette: Option<paint::Palette>,
+    reduce_motion: bool,
+    focus: Option<Action>,
     files: Vec<PathBuf>,
     history_back: Vec<PathBuf>,
     history_forward: Vec<PathBuf>,
@@ -386,7 +401,11 @@ impl Model {
         redraw(hwnd);
     }
     fn press_scale(&self, action: Action) -> f32 {
-        self.press[action.index()].value()
+        if self.reduce_motion {
+            1.
+        } else {
+            self.press[action.index()].value()
+        }
     }
     fn press_active(&self) -> bool {
         self.press.iter().any(|p| p.active())
@@ -416,12 +435,22 @@ impl Model {
         }
     }
     fn press_down(&mut self, action: Action, now: Instant) {
-        self.press[action.index()].down(now);
+        if !self.reduce_motion {
+            self.press[action.index()].down(now);
+        }
     }
     fn press_up(&mut self, action: Action, now: Instant) {
-        self.press[action.index()].release(now);
+        if self.reduce_motion {
+            self.press[action.index()].settle();
+        } else {
+            self.press[action.index()].release(now);
+        }
     }
     fn step_animations(&mut self, now: Instant) -> bool {
+        if self.reduce_motion {
+            self.finish_animations_now();
+            return false;
+        }
         let mut active = self.zoom_motion.step(&mut self.view, now);
         for p in &mut self.press {
             if p.active() {
@@ -549,7 +578,7 @@ impl Model {
         hit_test_logical(logical, l.w, l.h, self.zoomed, frame_x, frame_y)
     }
     fn chrome_alpha(&self) -> f32 {
-        if self.error || self.files.is_empty() {
+        if self.focus.is_some() || self.error || self.files.is_empty() {
             1.
         } else {
             self.chrome_fade.value
@@ -613,7 +642,7 @@ impl Model {
     }
     fn info_hit(&self, pointer: Point) -> Option<info::PanelHit> {
         let panel = self.info_panel()?;
-        info::hit_test(panel, pointer)
+        info::hit_test(panel, pointer, self.info.has_map())
     }
     fn info_resize_at(&self, pointer: Point) -> bool {
         self.info_hit(pointer) == Some(info::PanelHit::Resize)
@@ -666,6 +695,9 @@ impl Model {
             return None;
         }
         if let Some(panel) = self.info_panel().filter(|p| p.contains(self.mouse)) {
+            if self.info.is_open() && info::map_rect(panel).contains(self.mouse) {
+                return self.info.map_coordinates().map(|_| Action::OpenMap);
+            }
             return if self.image_ready() && self.info.file_actions_ready() {
                 info::file_action_at(panel, self.mouse)
             } else {
@@ -725,15 +757,162 @@ impl Model {
             return;
         }
         self.chrome_mode = mode;
-        self.chrome_fade.animate_to(mode.target(), Instant::now());
-        if self.chrome_fade.started.is_some() {
-            SetTimer(Some(hwnd), FADE, 16, None);
+        if self.reduce_motion {
+            self.chrome_fade.set_now(mode.target());
+            let _ = KillTimer(Some(hwnd), FADE);
+        } else {
+            self.chrome_fade.animate_to(mode.target(), Instant::now());
+            if self.chrome_fade.started.is_some() {
+                SetTimer(Some(hwnd), FADE, 16, None);
+            }
         }
         if mode != ChromeMode::Visible {
             self.clear_tip(hwnd);
             let _ = KillTimer(Some(hwnd), CHROME);
         }
         redraw(hwnd);
+    }
+    unsafe fn sync_accessibility(&mut self, hwnd: HWND) {
+        let colors = unsafe { accessibility::high_contrast_colors() };
+        let new_high_contrast = colors.is_some();
+        let new_palette = colors.as_ref().map(paint::high_contrast_palette);
+        let new_reduce = accessibility::system_reduce_motion();
+        let mut changed = self.high_contrast != new_high_contrast
+            || self.hc_palette != new_palette
+            || self.reduce_motion != new_reduce;
+        self.high_contrast = new_high_contrast;
+        self.hc_palette = new_palette;
+        self.reduce_motion = new_reduce;
+        if new_reduce {
+            let had_motion = self.zoom_motion.active()
+                || self.press_active()
+                || self.film.is_animating()
+                || self.info.is_animating()
+                || self.chrome_fade.started.is_some()
+                || self.live_badge_start.is_some();
+            self.finish_animations_now();
+            if had_motion {
+                let _ = KillTimer(Some(hwnd), FADE);
+                let _ = KillTimer(Some(hwnd), LIVE_BADGE);
+                self.sync_anim_timer(hwnd);
+                changed = true;
+            }
+        }
+        if changed {
+            redraw(hwnd);
+        }
+    }
+    fn finish_animations_now(&mut self) {
+        self.zoom_motion.finish_now(&mut self.view);
+        for press in &mut self.press {
+            press.settle();
+        }
+        let film_progress = self.film.progress();
+        let info_progress = self.info.progress();
+        self.film.settle_reveal();
+        self.info.settle_reveal();
+        self.chrome_fade.finish_now();
+        self.live_badge_elapsed = LIVE_BADGE_MS;
+        self.live_badge_start = None;
+        if (self.film.progress() - film_progress).abs() > 0.0001
+            || (self.info.progress() - info_progress).abs() > 0.0001
+        {
+            self.recompute_geometry();
+        }
+    }
+    /// Ordered keyboard-focusable buttons in logical window coordinates.
+    fn focusables(&self) -> Vec<Button> {
+        if self.photo.active || self.info.is_resizing() {
+            return Vec::new();
+        }
+        let l = self.layout();
+        if l.empty {
+            if self.loading {
+                return Vec::new();
+            }
+            let mut items = vec![l.start()];
+            if self.files.is_empty() {
+                items.push(l.folder());
+            } else if self.error {
+                for b in l.toolbar().buttons {
+                    if matches!(
+                        b.action,
+                        Action::Open | Action::Prev | Action::Next | Action::Film | Action::More
+                    ) {
+                        items.push(b);
+                    }
+                }
+            }
+            return items;
+        }
+        let mut items = Vec::new();
+        if self.live.clip.is_some() {
+            items.push(l.live());
+        }
+        if self.info.is_open() {
+            if let Some(panel) = self.info_panel() {
+                let close = info::close_rect(panel);
+                items.push(Button {
+                    action: Action::CloseInfo,
+                    x: close.center().0,
+                    y: close.center().1,
+                    width: close.width,
+                    height: close.height,
+                });
+                if self.image_ready() && self.info.file_actions_ready() {
+                    items.extend(info::file_buttons(panel));
+                }
+                if self.info.map_coordinates().is_some() {
+                    let map = info::map_rect(panel);
+                    items.push(Button {
+                        action: Action::OpenMap,
+                        x: map.center().0,
+                        y: map.center().1,
+                        width: map.width,
+                        height: map.height,
+                    });
+                }
+            }
+        }
+        for b in l.toolbar().buttons {
+            if !l.multiple && matches!(b.action, Action::Prev | Action::Next | Action::Film) {
+                continue;
+            }
+            if self.error
+                && !matches!(
+                    b.action,
+                    Action::Open | Action::Prev | Action::Next | Action::Film | Action::More
+                )
+            {
+                continue;
+            }
+            items.push(b);
+        }
+        items
+    }
+    fn focused_button(&self) -> Option<Button> {
+        let focus = self.focus?;
+        self.focusables().into_iter().find(|b| b.action == focus)
+    }
+    fn cycle_focus(&mut self, step: isize) -> bool {
+        let items = self.focusables();
+        if items.is_empty() {
+            let had = self.focus.take().is_some();
+            return had;
+        }
+        let len = items.len() as isize;
+        let current = self
+            .focus
+            .and_then(|a| items.iter().position(|b| b.action == a));
+        let next = match current {
+            Some(pos) => (pos as isize + step).rem_euclid(len) as usize,
+            None if step >= 0 => 0,
+            None => items.len() - 1,
+        };
+        let next_action = items[next].action;
+        let changed = self.focus != Some(next_action) || current.is_none();
+        self.focus = Some(next_action);
+        changed
     }
     unsafe fn show_chrome(&mut self, hwnd: HWND) {
         self.set_chrome_mode(hwnd, ChromeMode::Visible);
@@ -1425,6 +1604,10 @@ impl App {
             let _ = KillTimer(Some(self.hwnd), INFO_SLOW);
             self.m.info.set_open(false, Instant::now());
         }
+        if self.m.reduce_motion {
+            self.m.info.settle_reveal();
+            self.m.recompute_geometry();
+        }
         self.m.sync_anim_timer(self.hwnd);
         redraw(self.hwnd);
     }
@@ -1432,6 +1615,10 @@ impl App {
     unsafe fn close_info(&mut self) {
         let _ = KillTimer(Some(self.hwnd), INFO_SLOW);
         self.m.info.set_open(false, Instant::now());
+        if self.m.reduce_motion {
+            self.m.info.settle_reveal();
+            self.m.recompute_geometry();
+        }
         self.m.sync_anim_timer(self.hwnd);
         redraw(self.hwnd);
     }
@@ -1570,6 +1757,18 @@ impl App {
         use Action::*;
         self.m.suppress_tip(self.hwnd);
         self.m.last_clean_photo_click = false;
+        if action == CloseInfo {
+            self.close_info();
+            return;
+        }
+        if action == OpenMap {
+            if self.m.info.is_open() {
+                if let Some((lat, lng)) = self.m.info.map_coordinates() {
+                    info::open_map(self.hwnd, lat, lng);
+                }
+            }
+            return;
+        }
         if matches!(action, CopyName | CopyPath | RevealFile | CopyImage) {
             let m = &mut self.m;
             if m.image_ready() {
@@ -1613,6 +1812,9 @@ impl App {
             if self.m.files.len() > 1 {
                 let now = Instant::now();
                 self.m.film.toggle(now);
+                if self.m.reduce_motion {
+                    self.m.film.settle_reveal();
+                }
                 self.m.recompute_viewport();
                 self.m.follow_film(filmstrip::Follow::Center);
                 self.m.sync_anim_timer(self.hwnd);
@@ -1753,6 +1955,36 @@ impl App {
             }
             return true;
         }
+        let plain_focus_key =
+            GetKeyState(VK_MENU.0 as i32) >= 0 && GetKeyState(VK_CONTROL.0 as i32) >= 0;
+        if VIRTUAL_KEY(key) == VK_TAB && plain_focus_key {
+            if !repeat {
+                let step = if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+                    -1
+                } else {
+                    1
+                };
+                if self.m.cycle_focus(step) {
+                    self.m.clear_tip(self.hwnd);
+                    self.m.show_chrome(self.hwnd);
+                } else {
+                    self.m.focus = None;
+                    redraw(self.hwnd);
+                }
+            }
+            return true;
+        }
+        if matches!(VIRTUAL_KEY(key), VK_RETURN | VK_SPACE)
+            && plain_focus_key
+            && self.m.focused_button().is_some()
+        {
+            if !repeat {
+                if let Some(fb) = self.m.focused_button() {
+                    self.act(fb.action);
+                }
+            }
+            return true;
+        }
         let action = match VIRTUAL_KEY(key) {
             VK_LEFT | VK_PRIOR => Prev,
             VK_RIGHT | VK_NEXT | VK_SPACE => Next,
@@ -1776,6 +2008,11 @@ impl App {
             VK_ESCAPE if self.m.live.active() => Live,
             VK_F11 => Full,
             VK_ESCAPE if self.m.saved.is_some() => Full,
+            VK_ESCAPE if self.m.focus.is_some() => {
+                self.m.focus = None;
+                redraw(self.hwnd);
+                return true;
+            }
             VK_O if GetKeyState(VK_CONTROL.0 as i32) < 0 => Open,
             VK_RETURN if self.m.layout().empty => Open,
             _ => return false,
@@ -1928,9 +2165,14 @@ impl App {
                     if m.info.is_open() {
                         m.info.sync_layout(m.layout(), m.lang);
                     }
-                    m.live_badge_elapsed = 0.;
-                    m.live_badge_start = Some(Instant::now());
-                    SetTimer(Some(hwnd), LIVE_BADGE, 16, None);
+                    if m.reduce_motion {
+                        m.live_badge_elapsed = LIVE_BADGE_MS;
+                        m.live_badge_start = None;
+                    } else {
+                        m.live_badge_elapsed = 0.;
+                        m.live_badge_start = Some(Instant::now());
+                        SetTimer(Some(hwnd), LIVE_BADGE, 16, None);
+                    }
                     redraw(hwnd);
                 }
                 Ok(Reply::Image(id, pixels)) if id == m.generation => self.display(pixels),
@@ -2203,6 +2445,9 @@ impl App {
                 {
                     m.zoom_motion
                         .wheel(&mut m.view, steps, anchor, Instant::now());
+                    if m.reduce_motion {
+                        m.zoom_motion.finish_now(&mut m.view);
+                    }
                     m.sync_anim_timer(hwnd);
                 }
                 redraw(hwnd);
@@ -2229,6 +2474,9 @@ impl App {
                     if m.image_ready() && m.view.on_image(local) {
                         m.zoom_motion
                             .double_click(&mut m.view, local, Instant::now());
+                        if m.reduce_motion {
+                            m.zoom_motion.finish_now(&mut m.view);
+                        }
                         m.sync_anim_timer(hwnd);
                     }
                     redraw(hwnd);
@@ -2239,6 +2487,7 @@ impl App {
             WM_LBUTTONDOWN => {
                 let logical = Point(p.0 / m.dpi, p.1 / m.dpi);
                 m.mouse = logical;
+                m.focus = None;
                 m.suppress_tip(hwnd);
                 if m.caption_button(logical) == Some(CaptionAction::Fullscreen) {
                     if m.pixels.is_some() {
@@ -2265,6 +2514,10 @@ impl App {
                         match panel_hit {
                             info::PanelHit::Close => {
                                 self.close_info();
+                                return Some(LRESULT(0));
+                            }
+                            info::PanelHit::Map => {
+                                self.act(Action::OpenMap);
                                 return Some(LRESULT(0));
                             }
                             info::PanelHit::Resize => {
@@ -2589,6 +2842,7 @@ impl App {
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 m.sync_system_theme(hwnd);
+                m.sync_accessibility(hwnd);
                 return None;
             }
             WM_ACTIVATE => {
@@ -2968,6 +3222,7 @@ unsafe fn run() -> Result<()> {
         m.info.set_preferred_width(width);
     }
     m.resize(hwnd);
+    m.sync_accessibility(hwnd);
     let app = RefCell::new(App {
         hwnd,
         m,
@@ -3085,6 +3340,125 @@ mod tests {
             m.take_history_step(-1, |p| p != Path::new("missing.jpg")),
             Some(PathBuf::from("a.jpg"))
         );
+    }
+
+    #[test]
+    fn keyboard_focus_cycles_welcome_toolbar_and_sidebar_targets() {
+        let mut m = Model {
+            dpi: 1.,
+            window: Point(1100., 760.),
+            ..Default::default()
+        };
+        assert_eq!(m.focus, None);
+        assert!(m.cycle_focus(1));
+        assert_eq!(m.focus, Some(Action::Open));
+        assert_eq!(m.focused_button().map(|b| b.action), Some(Action::Open));
+        m.cycle_focus(1);
+        assert_eq!(m.focus, Some(Action::OpenFolder));
+        m.cycle_focus(1);
+        assert_eq!(m.focus, Some(Action::Open), "forward wraps");
+        m.cycle_focus(-1);
+        assert_eq!(m.focus, Some(Action::OpenFolder), "backward wraps");
+
+        m.loading = true;
+        assert!(m.focusables().is_empty());
+        assert!(m.cycle_focus(1), "clears a stale focus target");
+        assert_eq!(m.focus, None);
+        assert!(!m.cycle_focus(1));
+
+        m.loading = false;
+        m.files = vec!["a.jpg".into(), "b.jpg".into()];
+        let expected: Vec<Action> = m
+            .layout()
+            .toolbar()
+            .buttons
+            .iter()
+            .map(|b| b.action)
+            .collect();
+        let actual: Vec<Action> = m.focusables().into_iter().map(|b| b.action).collect();
+        assert_eq!(actual, expected);
+
+        m.files = vec!["a.jpg".into()];
+        let single: Vec<Action> = m.focusables().into_iter().map(|b| b.action).collect();
+        assert!(!single.contains(&Action::Prev) && !single.contains(&Action::Film));
+
+        m.error = true;
+        let errored: Vec<Action> = m.focusables().into_iter().map(|b| b.action).collect();
+        assert_eq!(errored.first(), Some(&Action::Open));
+        assert!(!errored.contains(&Action::Theme) && !errored.contains(&Action::Info));
+
+        // Sidebar focus items appear only while the sidebar is open and GPS is valid.
+        m.error = false;
+        m.focus = Some(Action::CloseInfo);
+        assert!(
+            m.focused_button().is_none(),
+            "hidden sidebar focus never activates"
+        );
+        m.focus = None;
+        m.info.set_open(true, Instant::now());
+        m.info.settle_reveal();
+        let ids: Vec<Action> = m.focusables().into_iter().map(|b| b.action).collect();
+        assert!(ids.contains(&Action::CloseInfo));
+        assert!(!ids.contains(&Action::OpenMap));
+        assert_eq!(m.info_hit(Point(5., 5.)), None, "off-panel map hit ignored");
+    }
+
+    #[test]
+    fn reduced_motion_settles_running_transitions_and_disables_press_scale() {
+        let mut m = Model {
+            dpi: 1.,
+            window: Point(1100., 760.),
+            files: vec!["a.jpg".into(), "b.jpg".into()],
+            ..Default::default()
+        };
+        m.view.size = Point(800., 600.);
+        m.view.viewport = Point(900., 550.);
+        let now = Instant::now();
+        m.zoom_motion.wheel(&mut m.view, 2., Point(200., 150.), now);
+        m.press_down(Action::In, now);
+        m.film.set_open(true, now);
+        m.info.set_open(true, now);
+        m.chrome_fade.animate_to(0., now);
+        assert!(m.zoom_motion.active() && m.press_active() && m.film.is_animating());
+        assert!(m.info.is_animating() && m.chrome_fade.started.is_some());
+
+        m.reduce_motion = true;
+        assert_eq!(m.press_scale(Action::In), 1.);
+        assert!(
+            !m.step_animations(now),
+            "reduced motion requests no animation timer"
+        );
+        assert!(!m.zoom_motion.active() && !m.press_active());
+        assert!(!m.film.is_animating() && m.film.progress() == 1.);
+        assert!(!m.info.is_animating() && m.info.progress() == 1.);
+        assert_eq!(m.chrome_fade.value, 0.);
+        assert_eq!(m.chrome_fade.started, None);
+    }
+
+    #[test]
+    fn high_contrast_palette_maps_system_colors_and_disables_chrome_fade() {
+        let colors = accessibility::HighContrastColors {
+            window: 0x000000,
+            text: 0xffffff,
+            button_face: 0x111111,
+            highlight: 0x222222,
+            highlight_text: 0xfefefe,
+            hotlight: 0xffff00,
+            gray_text: 0x888888,
+        };
+        let pal = paint::high_contrast_palette(&colors);
+        assert_eq!(pal.canvas, colors.window);
+        assert_eq!(pal.ink, colors.text);
+        assert_eq!(pal.accent, colors.hotlight);
+        assert_eq!(pal.brand, colors.highlight);
+        assert_eq!(pal.on_brand, colors.highlight_text);
+
+        let mut m = Model {
+            focus: Some(Action::Open),
+            ..Default::default()
+        };
+        m.chrome_fade.value = 0.2;
+        assert_eq!(m.chrome_alpha(), 1., "focused controls stay fully opaque");
     }
 
     #[test]

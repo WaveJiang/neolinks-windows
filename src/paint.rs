@@ -28,7 +28,7 @@ use windows::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Palette {
     pub(crate) canvas: u32,
     pub(crate) backdrop: u32,
@@ -80,6 +80,27 @@ pub(crate) fn palette(theme: Theme) -> Palette {
     } else {
         LIGHT
     }
+}
+
+pub(crate) fn high_contrast_palette(c: &crate::accessibility::HighContrastColors) -> Palette {
+    Palette {
+        canvas: c.window,
+        backdrop: c.window,
+        divider: c.text,
+        ink: c.text,
+        muted: c.text,
+        disabled: c.gray_text,
+        accent: c.hotlight,
+        brand: c.highlight,
+        brand_hover: c.highlight,
+        on_brand: c.highlight_text,
+        hover: c.button_face,
+        live_ink: c.text,
+    }
+}
+
+pub(crate) fn palette_for(m: &Model) -> Palette {
+    m.hc_palette.unwrap_or_else(|| palette(m.theme))
 }
 
 fn color(c: u32) -> D2D1_COLOR_F {
@@ -356,7 +377,9 @@ fn action_icon(action: Action, full: bool, dark: bool) -> Option<usize> {
         | Action::RevealFile
         | Action::Slideshow
         | Action::Delete
-        | Action::Rename => None,
+        | Action::Rename
+        | Action::CloseInfo
+        | Action::OpenMap => None,
         Action::Back => Some(I_CHEVRON_LEFT),
         Action::Forward => Some(I_CHEVRON_RIGHT),
     }
@@ -1559,6 +1582,15 @@ impl Painter {
         hover: Option<(u32, f32)>,
     ) -> bool {
         let dark = m.theme.dark();
+        if m.high_contrast {
+            // High contrast disables glass blur and soft translucency.
+            self.fill_alpha(draw, radius, p.canvas, 1.);
+            if let Some((color, alpha)) = hover {
+                self.fill_alpha(draw, radius, color, alpha);
+            }
+            self.stroke_alpha(draw, radius, p.divider, 1., 1.);
+            return false;
+        }
         // No photo exists beneath the windowed bottom dock. During sidebar
         // transforms, avoid CPU resampling changing glass patches every frame.
         // The themed material retains the same shape and contrast.
@@ -1619,6 +1651,11 @@ impl Painter {
         radius: f32,
     ) -> bool {
         let r = rect(b.x, b.y, b.width, b.height);
+        if m.high_contrast {
+            self.fill_alpha(r, radius, if active { p.brand } else { p.canvas }, 1.);
+            self.stroke_alpha(r, radius, p.divider, 1., 1.);
+            return false;
+        }
         let (base, base_alpha) = if active {
             (p.brand, 0.84)
         } else if hover {
@@ -1765,6 +1802,15 @@ impl Painter {
                 m.press_scale(folder.action),
             );
         }
+        if let Some(fb) = m.focused_button() {
+            self.stroke_alpha(
+                rect(fb.x, fb.y, fb.width + 8., fb.height + 8.),
+                14.,
+                p.accent,
+                1.,
+                2.,
+            );
+        }
     }
     unsafe fn controls(&mut self, m: &Model, l: Layout, p: &Palette) {
         if self.alpha <= 0.004 {
@@ -1773,7 +1819,7 @@ impl Painter {
         let hovered = m.hover();
         let dark = m.theme.dark();
         let (tint, tint_alpha) = frosted_tint(dark);
-        let bottom_visible = m.bottom_chrome_near(m.mouse);
+        let bottom_visible = m.bottom_chrome_near(m.mouse) || m.focus.is_some();
         if bottom_visible {
             crate::filmstrip::draw(self, m, l, p);
         }
@@ -1949,6 +1995,25 @@ impl Painter {
             if hover && m.tip.visible() {
                 self.tooltip(l, p, b.x, b.y - 40., &a.label(m.lang, l.full, dark));
             }
+        }
+        if let Some(fb) = m.focused_button().filter(|fb| {
+            !matches!(
+                fb.action,
+                Action::CloseInfo
+                    | Action::CopyName
+                    | Action::CopyPath
+                    | Action::RevealFile
+                    | Action::OpenMap
+            )
+        }) {
+            let radius = if fb.action == Action::Live { 19. } else { 12. };
+            self.stroke_alpha(
+                rect(fb.x, fb.y, fb.width + 6., fb.height + 6.),
+                radius,
+                p.accent,
+                1.,
+                2.,
+            );
         }
     }
     unsafe fn toast(&mut self, m: &Model, l: Layout, p: &Palette, text: &str, width: f32) {
@@ -2167,7 +2232,7 @@ impl Painter {
             self.video = None;
         }
         let l = m.layout();
-        let pal = palette(m.theme);
+        let pal = palette_for(m);
         let view_top = if l.full {
             0.
         } else {
@@ -2209,7 +2274,7 @@ impl Painter {
             }
             let w = snap(w * v.scale()).max(1.);
             let h = snap(h * v.scale()).max(1.);
-            if !l.full {
+            if !l.full && !m.high_contrast {
                 let (ow, oh) = if turns % 2 == 1 { (h, w) } else { (w, h) };
                 self.image_shadow(x, y, ow, oh, m.dpi, m.theme.dark());
             }

@@ -27,7 +27,7 @@ use std::{
     time::Instant,
 };
 use windows::{
-    core::{w, HSTRING},
+    core::{w, HSTRING, PCWSTR},
     Win32::{
         Foundation::*,
         Graphics::Imaging::*,
@@ -36,7 +36,10 @@ use windows::{
             Com::{StructuredStorage::*, *},
             Time::FileTimeToSystemTime,
         },
-        UI::WindowsAndMessaging::{PostMessageW, WM_APP},
+        UI::{
+            Shell::ShellExecuteW,
+            WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP},
+        },
     },
 };
 
@@ -148,7 +151,7 @@ pub fn close_rect(panel: Rect) -> Rect {
     }
 }
 
-fn file_buttons(panel: Rect) -> [Button; 3] {
+pub fn file_buttons(panel: Rect) -> [Button; 3] {
     let width = ((panel.width - 20.) / 3.).clamp(1., 84.);
     let mut x = panel.left + 10. + width / 2.;
     [Action::CopyName, Action::CopyPath, Action::RevealFile].map(|action| {
@@ -171,6 +174,42 @@ pub fn file_action_at(panel: Rect, p: Point) -> Option<Action> {
         .map(|b| b.action)
 }
 
+pub const MAP_BAR_HEIGHT: f32 = 48.;
+
+/// Docked bottom bar holding the explicit map button (never auto-opened).
+pub fn map_rect(panel: Rect) -> Rect {
+    Rect {
+        left: panel.left + PAD_X,
+        top: panel.bottom() - PAD_BOTTOM - 32.,
+        width: (panel.width - PAD_X * 2.).max(1.),
+        height: 32.,
+    }
+}
+
+/// OpenStreetMap link for validated coordinates. Coordinates are formatted
+/// from `f64` only, so no untrusted text ever enters the URL.
+pub fn map_url(lat: f64, lng: f64) -> String {
+    format!("https://www.openstreetmap.org/?mlat={lat:.5}&mlon={lng:.5}#map=15/{lat:.5}/{lng:.5}")
+}
+
+/// Called only on an explicit user click / keyboard activation.
+pub fn open_map(hwnd: HWND, lat: f64, lng: f64) {
+    if !is_usable_gps(lat, lng) {
+        return;
+    }
+    let url = HSTRING::from(map_url(lat, lng));
+    unsafe {
+        ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            PCWSTR(url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 /// Hot strip along the sidebar's right edge for width dragging. It starts
 /// below the header and extends slightly outside the card so the divider is
 /// easy to grab without touching text or scrollbar.
@@ -187,11 +226,12 @@ pub fn resize_rect(panel: Rect) -> Rect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelHit {
     Close,
+    Map,
     Resize,
     Body,
 }
 
-pub fn hit_test(panel: Rect, p: Point) -> Option<PanelHit> {
+pub fn hit_test(panel: Rect, p: Point, has_map: bool) -> Option<PanelHit> {
     if resize_rect(panel).contains(p) {
         return Some(PanelHit::Resize);
     }
@@ -200,6 +240,8 @@ pub fn hit_test(panel: Rect, p: Point) -> Option<PanelHit> {
     }
     if close_rect(panel).contains(p) {
         Some(PanelHit::Close)
+    } else if has_map && map_rect(panel).contains(p) {
+        Some(PanelHit::Map)
     } else {
         Some(PanelHit::Body)
     }
@@ -209,12 +251,13 @@ fn divider_y(panel: Rect) -> f32 {
     panel.top + PAD_TOP + HEADER_HEIGHT + ACTION_HEIGHT + HEADER_GAP
 }
 
-fn content_viewport(panel: Rect) -> Rect {
+fn content_viewport(panel: Rect, has_map: bool) -> Rect {
+    let bottom_reserve = if has_map { MAP_BAR_HEIGHT } else { 0. };
     Rect {
         left: panel.left + PAD_X,
         top: panel.top + CONTENT_TOP,
         width: (panel.width - PAD_X * 2.).max(1.),
-        height: (panel.height - CONTENT_TOP - PAD_BOTTOM).max(1.),
+        height: (panel.height - CONTENT_TOP - PAD_BOTTOM - bottom_reserve).max(1.),
     }
 }
 
@@ -242,6 +285,12 @@ impl Default for Reveal {
 }
 
 impl Reveal {
+    fn settle(&mut self) {
+        self.value = self.to;
+        self.from = self.to;
+        self.start = None;
+    }
+
     fn animate_to(&mut self, target: f32, now: Instant) {
         let target = target.clamp(0., 1.);
         if (self.to - target).abs() < 0.0001
@@ -366,6 +415,20 @@ impl InfoState {
     }
     pub fn step_reveal(&mut self, now: Instant) -> bool {
         self.reveal.step(now)
+    }
+    pub fn settle_reveal(&mut self) {
+        self.reveal.settle();
+    }
+    pub fn has_map(&self) -> bool {
+        self.map_coordinates().is_some()
+    }
+    /// Validated GPS coordinates from the displayed document, if present.
+    pub fn map_coordinates(&self) -> Option<(f64, f64)> {
+        let info = self.info.as_deref()?;
+        match (info.latitude, info.longitude) {
+            (Some(lat), Some(lng)) if is_usable_gps(lat, lng) => Some((lat, lng)),
+            _ => None,
+        }
     }
     pub fn sidebar_width(&self, l: Layout) -> f32 {
         sidebar_width_for(l.w, self.width)
@@ -2047,7 +2110,7 @@ fn status_for(state: &InfoState, lang: usize) -> Option<(&'static str, bool)> {
 
 pub fn max_scroll(state: &InfoState, l: Layout) -> f32 {
     let panel = state.resting_rect(l);
-    let viewport = content_viewport(panel);
+    let viewport = content_viewport(panel, state.has_map());
     (state.layout.height - viewport.height).max(0.)
 }
 
@@ -2083,13 +2146,17 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
     // Docked sidebar surface: beside the canvas, so no backdrop sampling is
     // needed. A near-opaque themed card keeps the reading surface steady and
     // cheap while the sidebar pushes the image area on open/close.
-    let (tint, _) = paint::frosted_tint(dark);
-    painter.fill_alpha(
-        d2d_rect(panel),
-        PANEL_RADIUS,
-        tint,
-        if dark { 0.92 } else { 0.96 },
-    );
+    if m.high_contrast {
+        painter.fill_alpha(d2d_rect(panel), PANEL_RADIUS, palette.canvas, 1.);
+    } else {
+        let (tint, _) = paint::frosted_tint(dark);
+        painter.fill_alpha(
+            d2d_rect(panel),
+            PANEL_RADIUS,
+            tint,
+            if dark { 0.92 } else { 0.96 },
+        );
+    }
     painter.stroke_alpha(d2d_rect(panel), PANEL_RADIUS, palette.divider, 0.9, 1.);
 
     let lang = m.lang;
@@ -2233,7 +2300,7 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
         1.,
     );
 
-    let viewport = content_viewport(panel);
+    let viewport = content_viewport(panel, state.has_map());
     let layout = &state.layout;
     let max_scroll = (layout.height - viewport.height).max(0.);
     let scroll = state.scroll.clamp(0., max_scroll);
@@ -2364,6 +2431,60 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
         palette.muted,
         0.55,
     );
+    if state.map_coordinates().is_some() {
+        let bar = map_rect(panel);
+        let bar_center = bar.center();
+        painter.line(
+            panel.left + PAD_X,
+            bar.top - 6.,
+            panel.right() - PAD_X,
+            bar.top - 6.,
+            palette.divider,
+            0.8,
+            1.,
+        );
+        let map_hover = state.is_open() && bar.contains(m.mouse);
+        if m.high_contrast {
+            painter.fill_alpha(d2d_rect(bar), 8., palette.canvas, 1.);
+        } else {
+            painter.fill_alpha(
+                d2d_rect(bar),
+                8.,
+                palette.accent,
+                if map_hover { 0.18 } else { 0.10 },
+            );
+        }
+        painter.stroke_alpha(d2d_rect(bar), 8., palette.accent, 0.55, 1.);
+        painter.text_scaled_in(
+            OPEN_IN_MAP[lang],
+            bar_center.0,
+            bar_center.1,
+            bar.width - 12.,
+            bar.height,
+            paint::TIP_FONT,
+            palette.accent,
+            m.dpi,
+            1.,
+        );
+    }
+    if let Some(fb) = m.focused_button().filter(|fb| {
+        matches!(
+            fb.action,
+            Action::CloseInfo
+                | Action::CopyName
+                | Action::CopyPath
+                | Action::RevealFile
+                | Action::OpenMap
+        )
+    }) {
+        let ring = Rect {
+            left: fb.x - fb.width / 2. - 2.,
+            top: fb.y - fb.height / 2. - 2.,
+            width: fb.width + 4.,
+            height: fb.height + 4.,
+        };
+        painter.stroke_alpha(d2d_rect(ring), 9., palette.accent, 1., 2.);
+    }
     painter.set_alpha(base_alpha);
 }
 
@@ -2430,18 +2551,23 @@ mod tests {
             let close = close_rect(panel);
             assert!(close.left >= panel.left && close.right() <= panel.right());
             assert!(close.top >= panel.top && close.bottom() <= panel.top + CONTENT_TOP);
-            let viewport = content_viewport(panel);
+            let viewport = content_viewport(panel, false);
             assert!(viewport.top > panel.top && viewport.bottom() <= panel.bottom());
+            let with_map = content_viewport(panel, true);
+            assert!((viewport.bottom() - with_map.bottom() - MAP_BAR_HEIGHT).abs() < 0.001);
             let resize = resize_rect(panel);
             assert!(resize.left < panel.right() && resize.right() > panel.right());
             assert!(resize.top >= panel.top + CONTENT_TOP);
             assert_eq!(
-                hit_test(panel, Point(resize.left + 1., resize.top + 10.)),
+                hit_test(panel, Point(resize.left + 1., resize.top + 10.), false),
                 Some(PanelHit::Resize)
             );
-            assert_eq!(hit_test(panel, close.center()), Some(PanelHit::Close));
             assert_eq!(
-                hit_test(panel, Point(panel.left + 30., panel.top + 90.)),
+                hit_test(panel, close.center(), false),
+                Some(PanelHit::Close)
+            );
+            assert_eq!(
+                hit_test(panel, Point(panel.left + 30., panel.top + 90.), false),
                 Some(PanelHit::Body)
             );
             // Slide-in starts fully off the left edge and pushes content only
@@ -3075,6 +3201,46 @@ mod tests {
         patch_inline(&mut out, gps_entries + 48, little, 5, 1, 1, [0, 0, 0, 0]);
         patch_entry(&mut out, gps_entries + 60, little, 6, 5, 1, alt_at);
         out
+    }
+
+    #[test]
+    fn map_button_geometry_url_and_activation_are_strictly_opt_in() {
+        let panel = panel_rect(layout_at(1100., 760., false), 1.);
+        let bar = map_rect(panel);
+        assert!(panel.contains(bar.center()));
+        assert!((bar.bottom() - (panel.bottom() - PAD_BOTTOM)).abs() < 0.001);
+        assert_eq!(hit_test(panel, bar.center(), true), Some(PanelHit::Map));
+        assert_eq!(hit_test(panel, bar.center(), false), Some(PanelHit::Body));
+
+        let mut state = InfoState::default();
+        assert!(!state.has_map());
+        assert_eq!(state.map_coordinates(), None);
+        state.info = Some(Arc::new(sample_info()));
+        assert_eq!(state.map_coordinates(), Some((39.90421, 116.40739)));
+        let url = map_url(39.90421, 116.40739);
+        assert_eq!(
+            url,
+            "https://www.openstreetmap.org/?mlat=39.90421&mlon=116.40739#map=15/39.90421/116.40739"
+        );
+
+        // Out-of-range or null-island coordinates never produce a map action.
+        let mut bad = sample_info();
+        bad.latitude = Some(0.);
+        bad.longitude = Some(0.);
+        state.info = Some(Arc::new(bad));
+        assert!(!state.has_map());
+
+        // Reduced motion settles reveal immediately at the target.
+        let now = Instant::now();
+        state.set_open(true, now);
+        assert!(state.is_animating());
+        state.settle_reveal();
+        assert!(!state.is_animating());
+        assert_eq!(state.progress(), 1.);
+        state.set_open(false, now);
+        state.settle_reveal();
+        assert!(!state.is_animating());
+        assert_eq!(state.progress(), 0.);
     }
 
     #[test]

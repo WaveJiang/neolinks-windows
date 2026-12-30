@@ -295,6 +295,12 @@ impl Default for Reveal {
 }
 
 impl Reveal {
+    fn settle(&mut self) {
+        self.value = self.to;
+        self.from = self.to;
+        self.start = None;
+    }
+
     fn animate_to(&mut self, target: f32, now: Instant) {
         let target = target.clamp(0., 1.);
         if (self.to - target).abs() < 0.0001
@@ -599,6 +605,10 @@ impl Filmstrip {
 
     pub fn step(&mut self, now: Instant) -> bool {
         self.reveal.step(now)
+    }
+
+    pub fn settle_reveal(&mut self) {
+        self.reveal.settle();
     }
 
     pub fn begin_press(&mut self, cell: Option<usize>) {

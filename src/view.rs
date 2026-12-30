@@ -129,6 +129,17 @@ impl ZoomMotion {
     pub fn cancel(&mut self) {
         self.motion = None;
     }
+    /// Jump straight to the pending target (used when reduced motion is on).
+    pub fn finish_now(&mut self, view: &mut View) -> bool {
+        let Some(m) = self.motion.take() else {
+            return false;
+        };
+        view.zoom(m.target, m.anchor);
+        if m.reset_at_end {
+            view.reset();
+        }
+        true
+    }
     pub fn wheel(&mut self, view: &mut View, steps: f32, anchor: Point, now: Instant) {
         if view.size.0 <= 0. || !steps.is_finite() || steps == 0. {
             return;
@@ -434,11 +445,13 @@ pub enum Action {
     Slideshow,
     Delete,
     Rename,
+    CloseInfo,
+    OpenMap,
 }
 use Action::*;
 
 impl Action {
-    pub const COUNT: usize = Rename as usize + 1;
+    pub const COUNT: usize = OpenMap as usize + 1;
     pub fn index(self) -> usize {
         self as usize
     }
@@ -473,6 +486,8 @@ impl Action {
             Slideshow => (SLIDESHOW, "F5"),
             Delete => (DELETE_PHOTO, "Del"),
             Rename => (RENAME_PHOTO, "F2"),
+            CloseInfo => (CLOSE_INFO, ""),
+            OpenMap => (OPEN_IN_MAP, ""),
         };
         (name[lang], key)
     }

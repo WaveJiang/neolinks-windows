@@ -8,6 +8,8 @@ WINDOWS_BATCHES = [
     ('复制名称', 'name_button', 'Copy name'),
     ('复制路径', 'path_button', 'Copy path'),
     ('定位文件', 'locate_button', 'Locate'),
+    ('在地图中打开', 'open_in_map', 'Open in Maps'),
+    ('关闭详情', 'close_info', 'Close details'),
     ('已复制图片', 'image_copied', 'Image copied'),
     ('已复制文件名', 'name_copied', 'File name copied'),
     ('已复制完整路径', 'path_copied', 'Full path copied'),
