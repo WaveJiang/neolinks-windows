@@ -135,7 +135,7 @@ unsafe fn orientation(frame: &IWICBitmapFrameDecode) -> u16 {
     1
 }
 
-unsafe fn factory() -> Result<IWICImagingFactory> {
+pub(crate) unsafe fn factory() -> Result<IWICImagingFactory> {
     CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
 }
 
@@ -154,6 +154,77 @@ unsafe fn brand_bitmap(bytes: &[u8]) -> Result<IWICBitmapSource> {
     let decoder =
         f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)?;
     WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &decoder.GetFrame(0)?)
+}
+
+fn srgb_profile_path() -> Option<PathBuf> {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+    let path =
+        PathBuf::from(root).join(r"System32\spool\drivers\color\sRGB Color Space Profile.icm");
+    path.is_file().then_some(path)
+}
+
+pub(crate) unsafe fn srgb_context(f: &IWICImagingFactory) -> Result<IWICColorContext> {
+    let ctx = f.CreateColorContext()?;
+    if let Some(path) = srgb_profile_path() {
+        if ctx
+            .InitializeFromFilename(&HSTRING::from(path.as_os_str()))
+            .is_ok()
+        {
+            return Ok(ctx);
+        }
+    }
+    ctx.InitializeFromExifColorSpace(1)?;
+    Ok(ctx)
+}
+
+/// Applies an embedded ICC profile to sRGB (32bpp BGRA) when present. Returns
+/// `None` on untagged/sRGB-less sources or any profile error so the caller can
+/// keep its standard fast conversion path.
+pub(crate) unsafe fn icc_to_srgb(
+    f: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+    source: &IWICBitmapSource,
+) -> Result<Option<IWICBitmapSource>> {
+    let mut contexts: Vec<Option<IWICColorContext>> = vec![None; 8];
+    let mut count = 0u32;
+    if frame.GetColorContexts(&mut contexts, &mut count).is_err() || count == 0 {
+        return Ok(None);
+    }
+    let Some(src_ctx) = contexts
+        .into_iter()
+        .flatten()
+        .find(|ctx| ctx.GetType().is_ok_and(|t| t == WICColorContextProfile))
+    else {
+        return Ok(None);
+    };
+    let dst_ctx = srgb_context(f)?;
+    let Ok(input) = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, source) else {
+        return Ok(None);
+    };
+    let Ok(transform) = f.CreateColorTransformer() else {
+        return Ok(None);
+    };
+    if transform
+        .Initialize(&input, &src_ctx, &dst_ctx, &GUID_WICPixelFormat32bppBGRA)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let Ok(result) = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &transform) else {
+        return Ok(None);
+    };
+    Ok(Some(result))
+}
+
+unsafe fn to_srgb_pbgra(
+    f: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+) -> Result<IWICBitmapSource> {
+    let native: IWICBitmapSource = frame.cast()?;
+    if let Ok(Some(converted)) = icc_to_srgb(f, frame, &native) {
+        return Ok(converted);
+    }
+    WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &native)
 }
 
 unsafe fn decode(path: &Path, max_bytes: Option<u64>) -> Result<Pixels> {
@@ -194,7 +265,7 @@ unsafe fn decode(path: &Path, max_bytes: Option<u64>) -> Result<Pixels> {
         8 => WICBitmapTransformRotate270,
         _ => WICBitmapTransformRotate0,
     };
-    let mut source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)?;
+    let mut source = to_srgb_pbgra(&f, &frame)?;
     if transform != WICBitmapTransformRotate0 {
         let rot = f.CreateBitmapFlipRotator()?;
         rot.Initialize(&source, transform)?;
@@ -595,5 +666,42 @@ mod tests {
         assert!(prefetch_rx.try_recv().is_err());
         photos.prefetch(2, vec![PathBuf::from("next.jpg")]);
         assert_eq!(prefetch_rx.try_recv().unwrap().id, 2);
+    }
+
+    #[test]
+    fn color_transform_pipeline_matches_srgb_reference() {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let f = factory().unwrap();
+            let decoder = f
+                .CreateDecoderFromFilename(
+                    &HSTRING::from("tests/fixtures/pattern.jpg"),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnDemand,
+                )
+                .unwrap();
+            let frame = decoder.GetFrame(0).unwrap();
+            let native: IWICBitmapSource = frame.cast().unwrap();
+            let bgr = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &native).unwrap();
+            let dst = srgb_context(&f).unwrap();
+            let transform = f.CreateColorTransformer().unwrap();
+            transform
+                .Initialize(&bgr, &dst, &dst, &GUID_WICPixelFormat32bppBGRA)
+                .unwrap();
+            let transformed =
+                WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &transform).unwrap();
+            let mut data = vec![0u8; 1024 * 968 * 4];
+            transformed
+                .CopyPixels(std::ptr::null(), 1024 * 4, &mut data)
+                .unwrap();
+            let pbgra = to_srgb_pbgra(&f, &frame).unwrap();
+            let mut out = vec![0u8; 1024 * 968 * 4];
+            pbgra
+                .CopyPixels(std::ptr::null(), 1024 * 4, &mut out)
+                .unwrap();
+            assert_eq!(data, out);
+            CoUninitialize();
+        }
     }
 }

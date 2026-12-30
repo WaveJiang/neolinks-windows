@@ -4,7 +4,7 @@
 //! decoded first (WIC scaler before allocating pixel memory), then live-motion
 //! detection runs at lower priority for the covered, currently visible paths.
 
-use super::{factory, orientation, Pixels};
+use super::{factory, orientation, to_srgb_pbgra, Pixels};
 use crate::{
     cache::{FileStamp, ImageCache},
     motion,
@@ -171,8 +171,7 @@ unsafe fn decode_thumbnail(path: &Path) -> Result<Pixels> {
     // Scale while still reading the native frame, then rotate the small
     // bitmap. A WIC scaler downstream of a flip rotator is pathologically slow.
     let (pre_w, pre_h) = if swaps { (th, tw) } else { (tw, th) };
-    let mut source: IWICBitmapSource =
-        WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)?;
+    let mut source: IWICBitmapSource = to_srgb_pbgra(&f, &frame)?;
     if (pre_w, pre_h) != (w, h) {
         let scaler = f.CreateBitmapScaler()?;
         scaler.Initialize(

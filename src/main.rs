@@ -10,6 +10,7 @@ mod gif;
 mod glass;
 mod hover_tip;
 mod info;
+mod mip;
 mod motion;
 mod paint;
 mod photos;
@@ -2177,6 +2178,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             fullscreen(hwnd, cell);
             return LRESULT(0);
         }
+        if msg == mip::MIP_READY {
+            redraw(hwnd);
+            return LRESULT(0);
+        }
         if msg == PHOTO_MENU {
             let pt = POINT {
                 x: lp.0 as i16 as i32,
@@ -2481,6 +2486,7 @@ mod tests {
             photos::READY,
             photos::thumbnails::READY,
             info::READY,
+            mip::MIP_READY,
             PICK,
             TOGGLE,
         ] {

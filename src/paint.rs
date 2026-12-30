@@ -460,6 +460,10 @@ pub struct Painter {
     text_cache: HashMap<(usize, u32, u32), HashMap<String, CachedText>>,
     text_entries: usize,
     text_tick: u64,
+    mip_worker: crate::mip::MipWorker,
+    mip_bitmaps: Vec<ID2D1Bitmap>,
+    mip_token: u64,
+    mip_requested: bool,
 }
 
 const TEXT_CACHE_LIMIT: usize = 512;
@@ -796,6 +800,10 @@ impl Painter {
             text_cache: HashMap::new(),
             text_entries: 0,
             text_tick: 0,
+            mip_worker: crate::mip::MipWorker::new(hwnd),
+            mip_bitmaps: Vec::new(),
+            mip_token: 0,
+            mip_requested: false,
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -2046,6 +2054,9 @@ impl Painter {
         if self.image.as_ref().map(|p| p.0) != m.shown {
             self.image = None;
             self.video = None;
+            self.mip_bitmaps.clear();
+            self.mip_requested = false;
+            self.mip_token = m.shown.unwrap_or(0);
             if let (Some(id), Some(p)) = (m.shown, &m.pixels) {
                 let properties = D2D1_BITMAP_PROPERTIES {
                     pixelFormat: D2D1_PIXEL_FORMAT {
@@ -2071,6 +2082,42 @@ impl Painter {
             if let (Some((_, bmp)), Some(p)) = (&self.image, &m.pixels) {
                 bmp.CopyFromMemory(None, p.data.as_ptr().cast(), p.w * 4)?;
                 self.image_serial = m.image_serial;
+            }
+            if m.gif.animated {
+                self.mip_bitmaps.clear();
+            }
+        }
+        if !m.gif.animated && !self.mip_requested && m.shown.is_some() {
+            if let Some(p) = &m.pixels {
+                self.mip_worker.submit(self.mip_token, p);
+                self.mip_requested = true;
+            }
+        }
+        for (token, mips) in self.mip_worker.drain() {
+            if token != self.mip_token || m.shown != Some(token) || m.gif.animated {
+                continue;
+            }
+            self.mip_bitmaps.clear();
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.,
+                dpiY: 96.,
+            };
+            for mp in mips {
+                if let Ok(bmp) = self.rt.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: mp.w,
+                        height: mp.h,
+                    },
+                    Some(mp.data.as_ptr().cast()),
+                    mp.w * 4,
+                    &props,
+                ) {
+                    self.mip_bitmaps.push(bmp);
+                }
             }
         }
         if let Some(frame) = &m.live.frame {
@@ -2163,8 +2210,22 @@ impl Painter {
             dest.top = snap(dest.top);
             dest.right = dest.left + w;
             dest.bottom = dest.top + h;
+            let chosen =
+                if m.live.frame.is_none() && !m.gif.animated && !self.mip_bitmaps.is_empty() {
+                    let base = image.GetPixelSize();
+                    let dims: Vec<(u32, u32)> = self
+                        .mip_bitmaps
+                        .iter()
+                        .map(|b| (b.GetPixelSize().width, b.GetPixelSize().height))
+                        .collect();
+                    crate::mip::select_mip((base.width, base.height), &dims, w, h)
+                        .and_then(|i| self.mip_bitmaps.get(i))
+                        .unwrap_or(image)
+                } else {
+                    image
+                };
             self.rt.DrawBitmap(
-                image,
+                chosen,
                 Some(&dest),
                 1.,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
