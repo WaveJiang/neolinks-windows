@@ -31,7 +31,7 @@ pwsh -NoProfile -File .\tools\update-key.ps1 -Action Backup -BackupFile 'E:\offl
 
 ## 自动构建验证与本机打包
 
-[Windows build and verification](https://github.com/WaveJiang/neolinks-windows/actions/workflows/windows-build.yml) 在推送到 `main`、提交 Pull Request 或维护者手动触发时，检查 `cargo fmt`、`cargo clippy --all-targets -- -D warnings`，并从公开源码构建、测试、短期保存未签名的测试产物。工具链版本由根目录 `rust-toolchain.toml` 固定（当前 1.101.0，CI 同步安装该版本）。GitHub Actions 不向 Releases 发布，不接触签名密钥。
+[Windows build and verification](https://github.com/WaveJiang/neolinks-windows/actions/workflows/windows-build.yml) 由维护者在 GitHub Actions 页面手动触发（`workflow_dispatch`）时，检查 `cargo fmt`、`cargo clippy --all-targets -- -D warnings`，并从公开源码构建、测试、短期保存未签名的测试产物（日常推送与 Pull Request 不自动触发构建）。工具链版本由根目录 `rust-toolchain.toml` 固定（当前 1.101.0，CI 同步安装该版本）。GitHub Actions 不向 Releases 发布，不接触签名密钥。
 
 实际发布包在维护者的 Windows 开发电脑完成：先 `pwsh -NoProfile -File .\build.ps1`，再 `pwsh -NoProfile -File .\build-installer.ps1 -MakeNSIS <已验证的 makensis.exe 路径>`。打包同时生成安装程序、便携 ZIP 及对应 SHA-256 文件；两种产物使用同一份经过测试的 EXE。避免依赖 CI 临时从第三方站点下载打包器，证书申请目前暂停。
 
