@@ -1,6 +1,6 @@
 # NeoLinks Windows
 
-[Windows 官网](https://wavejiang.github.io/neolinks-windows/) · [下载 Windows x64 便携版](https://github.com/WaveJiang/neolinks-windows/releases/tag/v0.1.0) · [Android 版](https://neolinks.top/#download)
+[Windows 官网](https://wavejiang.github.io/neolinks-windows/) · [下载 Windows x64 安装包](https://github.com/WaveJiang/neolinks-windows/releases/download/v0.1.0/NeoLinks-Windows-Setup-x64-0.1.0.exe) · [Android 版](https://neolinks.top/#download)
 
 NeoLinks Windows 是一款用 Rust 和 Win32 编写的本地看图工具。拖入图片或文件夹即可浏览，支持缩略图胶片栏、EXIF 信息、GIF 动画和实况照片播放。旋转和缩放只改变当前视图，程序不会修改原图或注册默认文件关联。
 
@@ -8,7 +8,9 @@ NeoLinks Windows 是一款用 Rust 和 Win32 编写的本地看图工具。拖�
 
 ## 快速开始
 
-在 [Releases](https://github.com/WaveJiang/neolinks-windows/releases) 下载 Windows x64 便携版 ZIP，解压后运行 `NeoLinks.exe`。当前预览版未签名，可用 `Get-FileHash -Algorithm SHA256` 对照发布页提供的校验值。首次运行无需安装开发工具。
+下载 Windows x64 安装包，双击运行，安装完成后从开始菜单打开 **NeoLinks Windows**。程序安装到当前用户的 `%LOCALAPPDATA%\Programs\NeoLinks Windows`，无需管理员权限。可从 Windows 设置的应用列表卸载，个人偏好会保留。
+
+需要免安装时，可以在 [Releases](https://github.com/WaveJiang/neolinks-windows/releases/tag/v0.1.0) 下载 ZIP，解压后运行 `NeoLinks.exe`。两种版本的看图程序相同。预览版未签名，可用 `Get-FileHash -Algorithm SHA256` 对照发布页提供的校验值。
 
 手机上想整理相册、编辑照片或添加水印，可以[下载 NeoLinks 安卓版](https://neolinks.top/#download)。Windows 欢迎页和标题栏右键菜单也提供该链接，点击后通过默认浏览器打开下载页。
 
@@ -27,6 +29,17 @@ pwsh -NoProfile -File .\build.ps1 -DebugBuild
 ```
 
 省略 `-DebugBuild` 可构建优化版本，输出到 `outputs/NeoLinks-Windows/`。启动程序无需 Rust、Python 或 FFmpeg。构建默认只写入本项目，显式传入 `-UpdateDev` 才会覆盖已有的 `%LOCALAPPDATA%\NeoLinksDev\NeoLinks.exe` 开发副本。
+
+## 生成安装包
+
+先运行不带 `-DebugBuild` 的构建脚本，再使用 [NSIS](https://nsis.sourceforge.io/) 编译安装包。已验证 NSIS 3.13。将 `makensis.exe` 放入 PATH 或通过 `-MakeNSIS` 传入完整路径。
+
+```powershell
+pwsh -NoProfile -File .\build.ps1
+pwsh -NoProfile -File .\build-installer.ps1
+```
+
+[安装脚本](installer/NeoLinks.nsi) 将当前 Release 目录中的程序和许可文件打包，输出安装程序和 SHA-256 校验文件到 `outputs/`。安装程序包含[NSIS 许可说明](installer/THIRD_PARTY_NOTICES.txt)。
 
 ## 看图
 
