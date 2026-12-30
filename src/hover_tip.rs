@@ -14,8 +14,12 @@ pub struct HoverTip {
 }
 
 impl HoverTip {
-    pub fn armed(&self) -> bool { self.since.is_some() }
-    pub fn visible(&self) -> bool { self.visible }
+    pub fn armed(&self) -> bool {
+        self.since.is_some()
+    }
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
 
     /// A click cancels a pending or visible hint for this exact target. Merely
     /// moving within the clicked button cannot arm it again.
@@ -26,12 +30,19 @@ impl HoverTip {
         self.visible = false;
     }
 
-    pub fn observe(&mut self, target: Option<Action>, point: Point, surface_changed: bool, now: Instant) -> bool {
+    pub fn observe(
+        &mut self,
+        target: Option<Action>,
+        point: Point,
+        surface_changed: bool,
+        now: Instant,
+    ) -> bool {
         let moves = (point.0 - self.anchor.0).hypot(point.1 - self.anchor.1);
-        if target == self.target && !surface_changed {
-            if target.is_none() || self.since.is_none() || moves <= STILL_RADIUS {
-                return false;
-            }
+        if target == self.target
+            && !surface_changed
+            && (target.is_none() || self.since.is_none() || moves <= STILL_RADIUS)
+        {
+            return false;
         }
         self.target = target;
         self.anchor = point;
@@ -62,7 +73,9 @@ impl HoverTip {
 mod tests {
     use super::*;
     use std::time::Duration;
-    fn at(now: Instant, ms: u64) -> Instant { now + Duration::from_millis(ms) }
+    fn at(now: Instant, ms: u64) -> Instant {
+        now + Duration::from_millis(ms)
+    }
 
     #[test]
     fn requires_sustained_hover_and_restarts_on_significant_motion() {
@@ -103,7 +116,10 @@ mod tests {
         let mut tip = HoverTip::default();
         tip.observe(Some(Action::Fit), Point(10., 10.), false, now);
         tip.observe(Some(Action::Rotate), Point(100., 10.), false, at(now, 800));
-        assert_eq!(tip.timer(Some(Action::Rotate), true, at(now, 1100)), Some(800));
+        assert_eq!(
+            tip.timer(Some(Action::Rotate), true, at(now, 1100)),
+            Some(800)
+        );
         assert_eq!(tip.timer(Some(Action::Rotate), false, at(now, 2500)), None);
         assert!(!tip.visible());
         tip.observe(None, Point(500., 0.), false, at(now, 2600));

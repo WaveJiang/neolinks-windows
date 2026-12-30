@@ -122,7 +122,12 @@ impl Patch {
                 dst.fill(0);
             } else {
                 // GIF transparency is binary. Transparent indices preserve the canvas.
-                for (to, from) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                for (to, from) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0.iter())
+                {
                     if from[3] != 0 {
                         to.copy_from_slice(from);
                     }

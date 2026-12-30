@@ -323,7 +323,9 @@ impl Sound {
             return;
         }
         let offset = pcm_offset(elapsed, self.rate, self.block);
-        let Some(tail) = self.pcm.get_mut(offset..).filter(|s| !s.is_empty()) else { return };
+        let Some(tail) = self.pcm.get_mut(offset..).filter(|s| !s.is_empty()) else {
+            return;
+        };
         *self.header = WAVEHDR {
             lpData: PSTR(tail.as_mut_ptr()),
             dwBufferLength: tail.len() as u32,
@@ -368,14 +370,21 @@ impl Control {
     fn wait(&mut self, clock: Instant, ticks: i64, sound: &mut Option<Sound>) -> bool {
         let deadline = Duration::from_nanos(ticks.clamp(0, 600_000_000) as u64 * 100);
         loop {
-            match self.changes.recv_timeout(deadline.saturating_sub(clock.elapsed())) {
+            match self
+                .changes
+                .recv_timeout(deadline.saturating_sub(clock.elapsed()))
+            {
                 Err(RecvTimeoutError::Timeout) => return true,
                 Err(RecvTimeoutError::Disconnected) => return false,
                 Ok(muted) => {
                     self.muted = muted;
-                    if !self.refresh() { return false; }
+                    if !self.refresh() {
+                        return false;
+                    }
                     if let Some(sound) = sound {
-                        unsafe { sound.sync(self.muted, clock.elapsed()); }
+                        unsafe {
+                            sound.sync(self.muted, clock.elapsed());
+                        }
                     }
                 }
             }
@@ -452,7 +461,10 @@ mod tests {
             }
             assert!(player.frame.is_none() && !player.active());
             assert!(tx.send(Event::Failed).is_err());
-            let mut control = Control { changes: rx, muted: false };
+            let mut control = Control {
+                changes: rx,
+                muted: false,
+            };
             assert!(!control.wait(Instant::now(), 10_000_000, &mut None));
         }
     }
@@ -464,13 +476,19 @@ mod tests {
             session: Some(Session { events, mute }),
             ..Default::default()
         };
-        let mut control = Control { changes, muted: false };
+        let mut control = Control {
+            changes,
+            muted: false,
+        };
         player.toggle_mute();
         assert!(control.wait(Instant::now(), 0, &mut None));
         assert!(control.muted && player.active());
         player.toggle_mute();
         assert!(control.refresh() && !control.muted);
-        assert_eq!(pcm_offset(Duration::from_micros(500_019), 48_000, 4), 96_000);
+        assert_eq!(
+            pcm_offset(Duration::from_micros(500_019), 48_000, 4),
+            96_000
+        );
         player.toggle_mute();
         player.clear_clip();
         assert!(player.muted && !player.active());

@@ -6,7 +6,13 @@ use windows::{
     Win32::{
         Foundation::{ERROR_SUCCESS, HWND, POINT},
         System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
-        UI::{Controls::{TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDCBF_CLOSE_BUTTON}, WindowsAndMessaging::*},
+        UI::{
+            Controls::{
+                TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CLOSE_BUTTON,
+                TDF_ALLOW_DIALOG_CANCELLATION,
+            },
+            WindowsAndMessaging::*,
+        },
     },
 };
 
@@ -142,11 +148,18 @@ pub fn save_live_muted(muted: bool) {
 }
 
 pub fn load_info_width() -> Option<f32> {
-    fs::read_to_string(preference_dir()?.join("info_width.txt")).ok()?.trim().parse().ok()
+    fs::read_to_string(preference_dir()?.join("info_width.txt"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 pub fn save_info_width(width: f32) {
-    write_preference(preference_dir().map(|p| p.join("info_width.txt")), width.to_string().as_bytes());
+    write_preference(
+        preference_dir().map(|p| p.join("info_width.txt")),
+        width.to_string().as_bytes(),
+    );
 }
 
 /// Screen-space window rectangle (physical pixels, matching Win32 window
@@ -200,10 +213,7 @@ impl WindowMemory {
             "0" => false,
             _ => return None,
         };
-        if parts.next().is_some()
-            || width < MIN_SAVED_WIDTH
-            || height < MIN_SAVED_HEIGHT
-        {
+        if parts.next().is_some() || width < MIN_SAVED_WIDTH || height < MIN_SAVED_HEIGHT {
             return None;
         }
         Some(Self {
@@ -234,8 +244,7 @@ impl WindowMemory {
         let r = self.rect;
         let title_height = TITLE_GRAB_HEIGHT.min(r.height);
         works.iter().any(|w| {
-            let visible_width =
-                (r.right().min(w.right) - r.left.max(w.left)).max(0);
+            let visible_width = (r.right().min(w.right) - r.left.max(w.left)).max(0);
             let visible_title_height =
                 ((r.top + title_height).min(w.bottom) - r.top.max(w.top)).max(0);
             visible_width >= MIN_TITLE_VISIBLE_WIDTH
@@ -250,10 +259,7 @@ pub fn load_window() -> Option<WindowMemory> {
 }
 
 pub fn save_window(memory: WindowMemory) {
-    write_preference(
-        window_memory_path(),
-        memory.serialize().as_bytes(),
-    );
+    write_preference(window_memory_path(), memory.serialize().as_bytes());
 }
 
 /// Folder used by the previous Open dialog; ignored if it no longer exists.
@@ -331,14 +337,14 @@ pub unsafe fn popup(
         )
         .is_ok();
     let ready = attached
-        && AppendMenuW(menu, MF_STRING, UPDATE, &HSTRING::from(strings::UPDATE_CHECK[lang])).is_ok()
         && AppendMenuW(
             menu,
             MF_STRING,
-            ABOUT,
-            &HSTRING::from(strings::ABOUT[lang]),
+            UPDATE,
+            &HSTRING::from(strings::UPDATE_CHECK[lang]),
         )
-        .is_ok();
+        .is_ok()
+        && AppendMenuW(menu, MF_STRING, ABOUT, &HSTRING::from(strings::ABOUT[lang])).is_ok();
     let selection = if ready {
         let _ = SetForegroundWindow(hwnd);
         TrackPopupMenu(
@@ -371,26 +377,49 @@ pub unsafe fn popup(
 
 pub unsafe fn open_android(hwnd: HWND, lang: usize) {
     let result = windows::Win32::UI::Shell::ShellExecuteW(
-        Some(hwnd), w!("open"), &HSTRING::from(ANDROID_URL),
-        PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL,
+        Some(hwnd),
+        w!("open"),
+        &HSTRING::from(ANDROID_URL),
+        PCWSTR::null(),
+        PCWSTR::null(),
+        SW_SHOWNORMAL,
     );
     if result.0 as isize <= 32 {
         let message = format!("{}\n\n{ANDROID_URL}", strings::BROWSER_FAILED[lang]);
-        MessageBoxW(Some(hwnd), &HSTRING::from(message), w!("NeoLinks"), MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(message),
+            w!("NeoLinks"),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
 }
 
 /// Returns true when the user requests a manual update check from About.
 pub unsafe fn about(hwnd: HWND, lang: usize) -> bool {
     let title = HSTRING::from(strings::ABOUT[lang]);
-    let content = HSTRING::from(format!("{}\n{} {}", strings::ABOUT_DESCRIPTION[lang], strings::VERSION[lang], env!("CARGO_PKG_VERSION")));
+    let content = HSTRING::from(format!(
+        "{}\n{} {}",
+        strings::ABOUT_DESCRIPTION[lang],
+        strings::VERSION[lang],
+        env!("CARGO_PKG_VERSION")
+    ));
     let android = HSTRING::from(strings::ANDROID_LINK[lang]);
     let update = HSTRING::from(strings::UPDATE_CHECK[lang]);
     let website = HSTRING::from(strings::ABOUT_WEBSITE[lang]);
     let buttons = [
-        TASKDIALOG_BUTTON { nButtonID: 100, pszButtonText: PCWSTR(update.as_ptr()) },
-        TASKDIALOG_BUTTON { nButtonID: 101, pszButtonText: PCWSTR(website.as_ptr()) },
-        TASKDIALOG_BUTTON { nButtonID: 102, pszButtonText: PCWSTR(android.as_ptr()) },
+        TASKDIALOG_BUTTON {
+            nButtonID: 100,
+            pszButtonText: PCWSTR(update.as_ptr()),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: 101,
+            pszButtonText: PCWSTR(website.as_ptr()),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: 102,
+            pszButtonText: PCWSTR(android.as_ptr()),
+        },
     ];
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
@@ -409,13 +438,33 @@ pub unsafe fn about(hwnd: HWND, lang: usize) -> bool {
     if TaskDialogIndirect(&config, Some(&mut chosen), None, None).is_ok() {
         match chosen {
             100 => return true,
-            101 => { let _ = windows::Win32::UI::Shell::ShellExecuteW(Some(hwnd), w!("open"), w!("https://wavejiang.github.io/neolinks-windows/"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
+            101 => {
+                let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                    Some(hwnd),
+                    w!("open"),
+                    w!("https://wavejiang.github.io/neolinks-windows/"),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
             102 => open_android(hwnd, lang),
             _ => {}
         }
     } else {
-        let text = HSTRING::from(format!("NeoLinks\n{}\n\n{}\n{}", content.to_string_lossy(), strings::ANDROID_LINK[lang], ANDROID_URL));
-        if MessageBoxW(Some(hwnd), &text, &title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION) == IDYES {
+        let text = HSTRING::from(format!(
+            "NeoLinks\n{}\n\n{}\n{}",
+            content.to_string_lossy(),
+            strings::ANDROID_LINK[lang],
+            ANDROID_URL
+        ));
+        if MessageBoxW(
+            Some(hwnd),
+            &text,
+            &title,
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION,
+        ) == IDYES
+        {
             open_android(hwnd, lang);
         }
     }

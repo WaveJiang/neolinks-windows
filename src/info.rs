@@ -7,7 +7,7 @@
 use crate::{
     anim::fast_out_slow_in,
     cache::FileStamp,
-    paint::{self, Palette, Painter},
+    paint::{self, Painter, Palette},
     strings::*,
     view::{Action, Button, Layout, Point},
     Model,
@@ -165,7 +165,10 @@ fn file_buttons(panel: Rect) -> [Button; 3] {
 }
 
 pub fn file_action_at(panel: Rect, p: Point) -> Option<Action> {
-    file_buttons(panel).into_iter().find(|b| b.contains(p)).map(|b| b.action)
+    file_buttons(panel)
+        .into_iter()
+        .find(|b| b.contains(p))
+        .map(|b| b.action)
 }
 
 /// Hot strip along the sidebar's right edge for width dragging. It starts
@@ -430,7 +433,9 @@ impl InfoState {
     // The Live probe can finish before or after EXIF. Keep the badge and the
     // video section bound to the same document, including during a resize.
     fn sync_live(&mut self) {
-        self.live = self.latest_live.as_ref()
+        self.live = self
+            .latest_live
+            .as_ref()
             .filter(|(id, _)| *id == self.request_id)
             .map(|(_, video)| video.clone());
     }
@@ -517,9 +522,7 @@ impl InfoState {
     pub fn sync_layout(&mut self, l: Layout, lang: usize) {
         let panel = self.resting_rect(l);
         let width = text_column_width(panel);
-        if self.layout_rev != self.content_rev
-            || self.layout_width.to_bits() != width.to_bits()
-        {
+        if self.layout_rev != self.content_rev || self.layout_width.to_bits() != width.to_bits() {
             let mut doc = self
                 .info
                 .as_deref()
@@ -701,26 +704,41 @@ fn local_time(value: u64) -> Option<SYSTEMTIME> {
 fn filetime_string(value: u64) -> Option<String> {
     let system = local_time(value)?;
     Some(format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            system.wYear, system.wMonth, system.wDay, system.wHour, system.wMinute
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        system.wYear, system.wMonth, system.wDay, system.wHour, system.wMinute
     ))
 }
 
 fn date_key(parts: [u16; 6]) -> Option<u64> {
     let [year, month, day, hour, minute, second] = parts;
-    if year == 0 || !(1..=12).contains(&month) || !(1..=31).contains(&day)
-        || hour > 23 || minute > 59 || second > 59 {
+    if year == 0
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
         return None;
     }
-    Some(parts.into_iter().fold(0, |n, part| n * 100 + u64::from(part)))
+    Some(
+        parts
+            .into_iter()
+            .fold(0, |n, part| n * 100 + u64::from(part)),
+    )
 }
 
 fn exif_sort_key(raw: &str) -> Option<u64> {
     let raw = raw.trim();
-    if !raw.is_ascii() || raw.len() < 19 { return None; }
+    if !raw.is_ascii() || raw.len() < 19 {
+        return None;
+    }
     date_key([
-        raw[..4].parse().ok()?, raw[5..7].parse().ok()?, raw[8..10].parse().ok()?,
-        raw[11..13].parse().ok()?, raw[14..16].parse().ok()?, raw[17..19].parse().ok()?,
+        raw[..4].parse().ok()?,
+        raw[5..7].parse().ok()?,
+        raw[8..10].parse().ok()?,
+        raw[11..13].parse().ok()?,
+        raw[14..16].parse().ok()?,
+        raw[17..19].parse().ok()?,
     ])
 }
 
@@ -728,8 +746,12 @@ fn exif_sort_key(raw: &str) -> Option<u64> {
 /// in the panel, retaining seconds and skipping WIC decode entirely.
 pub fn capture_sort_key(path: &Path) -> Option<u64> {
     if let Some(exif) = read_exif(path) {
-        if let Some(key) = exif.date_original.as_deref().and_then(exif_sort_key)
-            .or_else(|| exif.datetime.as_deref().and_then(exif_sort_key)) {
+        if let Some(key) = exif
+            .date_original
+            .as_deref()
+            .and_then(exif_sort_key)
+            .or_else(|| exif.datetime.as_deref().and_then(exif_sort_key))
+        {
             return Some(key);
         }
     }
@@ -821,8 +843,7 @@ pub fn read_image_info(path: &Path) -> Option<ImageInfo> {
     };
 
     let exif = read_exif(path);
-    let (mut width, mut height, wic_orientation) =
-        unsafe { frame_info(path) }.unwrap_or((0, 0, 1));
+    let (mut width, mut height, wic_orientation) = unsafe { frame_info(path) }.unwrap_or((0, 0, 1));
     let orientation = if wic_orientation > 1 {
         wic_orientation
     } else {
@@ -869,21 +890,18 @@ pub fn read_image_info(path: &Path) -> Option<ImageInfo> {
         }
         info.shutter = exif.exposure.and_then(format_shutter);
         info.aperture = exif.f_number.map(|v| format!("f/{}", format_decimal1(v)));
-        let equiv = exif
-            .focal_35
-            .filter(|v| *v > 0.)
-            .or_else(|| {
-                equivalent_focal(
-                    exif.focal?,
-                    if source_width > 0 {
-                        source_width as f64
-                    } else {
-                        exif.pixel_x.unwrap_or(0) as f64
-                    },
-                    exif.focal_plane_x?,
-                    exif.focal_plane_unit,
-                )
-            });
+        let equiv = exif.focal_35.filter(|v| *v > 0.).or_else(|| {
+            equivalent_focal(
+                exif.focal?,
+                if source_width > 0 {
+                    source_width as f64
+                } else {
+                    exif.pixel_x.unwrap_or(0) as f64
+                },
+                exif.focal_plane_x?,
+                exif.focal_plane_unit,
+            )
+        });
         if let Some(equiv) = equiv {
             info.equiv_focal = Some(format!("{}mm", format_decimal1(equiv)));
         } else {
@@ -1152,7 +1170,7 @@ fn parse_ifd<R: FnMut(u32, usize) -> Option<Vec<u8>>>(
         return None;
     }
     let mut entries = Vec::with_capacity(count);
-    for chunk in raw.chunks_exact(12) {
+    for chunk in raw.as_chunks::<12>().0 {
         entries.push(Entry {
             tag: u16_at(little, chunk, 0)?,
             typ: u16_at(little, chunk, 2)?,
@@ -1288,8 +1306,7 @@ fn parse_tiff<R: FnMut(u32, usize) -> Option<Vec<u8>>>(mut read: R) -> Option<Ex
         model: find(TAG_MODEL).and_then(|e| entry_string(little, &mut read, e)),
         lens: find(TAG_LENS_MODEL).and_then(|e| entry_string(little, &mut read, e)),
         artist: find(TAG_ARTIST).and_then(|e| entry_string(little, &mut read, e)),
-        date_original: find(TAG_DATETIME_ORIGINAL)
-            .and_then(|e| entry_string(little, &mut read, e)),
+        date_original: find(TAG_DATETIME_ORIGINAL).and_then(|e| entry_string(little, &mut read, e)),
         datetime: find(TAG_DATETIME).and_then(|e| entry_string(little, &mut read, e)),
         orientation: find(TAG_ORIENTATION)
             .and_then(|e| entry_u32(little, &mut read, e))
@@ -1318,10 +1335,9 @@ fn parse_tiff<R: FnMut(u32, usize) -> Option<Vec<u8>>>(mut read: R) -> Option<Ex
     let lng_ref = gps_find(3).and_then(|e| entry_string(little, &mut read, e));
     let lng_values = gps_find(4).and_then(|e| entry_rationals(little, &mut read, e));
     if let (Some(lat_values), Some(lng_values)) = (lat_values, lng_values) {
-        if let (Some(mut lat), Some(mut lng)) = (
-            dms_to_degrees(&lat_values),
-            dms_to_degrees(&lng_values),
-        ) {
+        if let (Some(mut lat), Some(mut lng)) =
+            (dms_to_degrees(&lat_values), dms_to_degrees(&lng_values))
+        {
             if lat_ref
                 .as_deref()
                 .is_some_and(|r| r.trim().eq_ignore_ascii_case("S"))
@@ -1669,7 +1685,10 @@ fn single(label: &'static str, value: String) -> Row {
 fn video_section(video: &crate::motion::VideoInfo, lang: usize) -> Option<Section> {
     let mut cells = Vec::new();
     if let Some((w, h)) = video.size {
-        cells.push(Cell { label: EDITOR_RESOLUTION[lang], value: format!("{w} × {h}") });
+        cells.push(Cell {
+            label: EDITOR_RESOLUTION[lang],
+            value: format!("{w} × {h}"),
+        });
     }
     if let Some(seconds) = video.seconds {
         let cs = (seconds * 100.).round() as u64;
@@ -1679,7 +1698,10 @@ fn video_section(video: &crate::motion::VideoInfo, lang: usize) -> Option<Sectio
         });
     }
     if let Some(codec) = &video.codec {
-        cells.push(Cell { label: GALLERY_INFO_VIDEO_CODEC[lang], value: codec.clone() });
+        cells.push(Cell {
+            label: GALLERY_INFO_VIDEO_CODEC[lang],
+            value: codec.clone(),
+        });
     }
     if let Some(rate) = video.fps {
         let rate = format!("{rate:.2}");
@@ -1690,7 +1712,12 @@ fn video_section(video: &crate::motion::VideoInfo, lang: usize) -> Option<Sectio
     }
     (!cells.is_empty()).then(|| Section {
         title: LIVE_VIDEO[lang],
-        rows: cells.chunks(2).map(|pair| Row { cells: pair.to_vec() }).collect(),
+        rows: cells
+            .chunks(2)
+            .map(|pair| Row {
+                cells: pair.to_vec(),
+            })
+            .collect(),
     })
 }
 
@@ -1722,7 +1749,10 @@ pub fn build_doc(info: &ImageInfo, lang: usize, loading: bool) -> Vec<Section> {
             format_resolution(info.width, info.height),
         ));
     } else if !loading {
-        basic.push(single(EDITOR_RESOLUTION[lang], STATE_UNKNOWN[lang].to_string()));
+        basic.push(single(
+            EDITOR_RESOLUTION[lang],
+            STATE_UNKNOWN[lang].to_string(),
+        ));
     }
     sections.push(Section {
         title: GALLERY_INFO_BASIC[lang],
@@ -1930,11 +1960,7 @@ pub struct DocLayout {
     pub height: f32,
 }
 
-pub fn layout_doc(
-    doc: &[Section],
-    width: f32,
-    status: Option<(&'static str, bool)>,
-) -> DocLayout {
+pub fn layout_doc(doc: &[Section], width: f32, status: Option<(&'static str, bool)>) -> DocLayout {
     let width = width.max(1.);
     let mut items = Vec::new();
     let mut y = 0.;
@@ -2081,9 +2107,7 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
     }
     let tag_widths: Vec<f32> = tags
         .iter()
-        .map(|tag| {
-            (estimate_width(tag, TAG_FONT_SIZE) * 1.08 + 18.).max(TAG_MIN_WIDTH)
-        })
+        .map(|tag| (estimate_width(tag, TAG_FONT_SIZE) * 1.08 + 18.).max(TAG_MIN_WIDTH))
         .collect();
     let tags_total: f32 = tag_widths.iter().sum::<f32>()
         + if tag_widths.is_empty() {
@@ -2163,20 +2187,39 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
         1.4,
     );
     let ready = state.file_actions_ready() && m.image_ready();
-    for (button, label) in file_buttons(panel).into_iter().zip([NAME_BUTTON, PATH_BUTTON, LOCATE_BUTTON]) {
+    for (button, label) in
+        file_buttons(panel)
+            .into_iter()
+            .zip([NAME_BUTTON, PATH_BUTTON, LOCATE_BUTTON])
+    {
         let hover = ready && button.contains(m.mouse);
         if hover {
-            painter.fill_alpha(d2d_rect(Rect {
-                left: button.x - button.width / 2. + 1.,
-                top: button.y - button.height / 2. + 2.,
-                width: button.width - 2.,
-                height: button.height - 4.,
-            }), 7., palette.accent, 0.10);
+            painter.fill_alpha(
+                d2d_rect(Rect {
+                    left: button.x - button.width / 2. + 1.,
+                    top: button.y - button.height / 2. + 2.,
+                    width: button.width - 2.,
+                    height: button.height - 4.,
+                }),
+                7.,
+                palette.accent,
+                0.10,
+            );
         }
         painter.text_scaled_in(
-            label[lang], button.x, button.y, button.width, button.height, paint::TIP_FONT,
-            if m.error { palette.disabled } else { palette.accent },
-            m.dpi, m.press_scale(button.action),
+            label[lang],
+            button.x,
+            button.y,
+            button.width,
+            button.height,
+            paint::TIP_FONT,
+            if m.error {
+                palette.disabled
+            } else {
+                palette.accent
+            },
+            m.dpi,
+            m.press_scale(button.action),
         );
     }
     let divider = divider_y(panel);
@@ -2205,12 +2248,7 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
     let tau = std::f32::consts::TAU;
     for item in &layout.items {
         match item {
-            Item::Section {
-                x,
-                y,
-                width,
-                text,
-            } => painter.info_text(
+            Item::Section { x, y, width, text } => painter.info_text(
                 text,
                 base_x + x,
                 base_y + y,
@@ -2219,12 +2257,7 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
                 paint::INFO_SECTION_FONT,
                 palette.accent,
             ),
-            Item::Label {
-                x,
-                y,
-                width,
-                text,
-            } => painter.info_text(
+            Item::Label { x, y, width, text } => painter.info_text(
                 text,
                 base_x + x,
                 base_y + y,
@@ -2233,12 +2266,7 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
                 paint::INFO_LABEL_FONT,
                 palette.muted,
             ),
-            Item::Value {
-                x,
-                y,
-                width,
-                text,
-            } => painter.info_text(
+            Item::Value { x, y, width, text } => painter.info_text(
                 text,
                 base_x + x,
                 base_y + y,
@@ -2411,10 +2439,7 @@ mod tests {
                 hit_test(panel, Point(resize.left + 1., resize.top + 10.)),
                 Some(PanelHit::Resize)
             );
-            assert_eq!(
-                hit_test(panel, close.center()),
-                Some(PanelHit::Close)
-            );
+            assert_eq!(hit_test(panel, close.center()), Some(PanelHit::Close));
             assert_eq!(
                 hit_test(panel, Point(panel.left + 30., panel.top + 90.)),
                 Some(PanelHit::Body)
@@ -2645,8 +2670,7 @@ mod tests {
             Some(36.)
         );
         assert_eq!(
-            equivalent_focal(6.765, 4032., 4032. * 25.4 / (6.765 * 2.), Some(2))
-                .map(|v| v.round()),
+            equivalent_focal(6.765, 4032., 4032. * 25.4 / (6.765 * 2.), Some(2)).map(|v| v.round()),
             Some(18.)
         );
         assert_eq!(equivalent_focal(6.765, 4032., 430.0, None), None);
@@ -2696,13 +2720,13 @@ mod tests {
         let mut info = sample_info();
         let doc = build_doc(&info, 0, false);
         let titles: Vec<_> = doc.iter().map(|s| s.title).collect();
-        assert_eq!(
-            titles,
-            vec!["基本信息", "时间信息", "拍摄信息", "位置信息"]
-        );
+        assert_eq!(titles, vec!["基本信息", "时间信息", "拍摄信息", "位置信息"]);
         let basic = &doc[0];
         assert_eq!(basic.rows[0].cells[0].value, "IMG_2026.jpg");
-        assert_eq!(basic.rows[1].cells[0].value, r"D:\Pictures\Trip\IMG_2026.jpg");
+        assert_eq!(
+            basic.rows[1].cells[0].value,
+            r"D:\Pictures\Trip\IMG_2026.jpg"
+        );
         let pair = &basic.rows[2];
         assert_eq!(pair.cells.len(), 2);
         assert_eq!(pair.cells[0].value, "3.3 MB");
@@ -2777,7 +2801,10 @@ mod tests {
         let doc = build_doc(&sample_info(), 0, false);
         let layout = layout_doc(&doc, 300., None);
         assert!(layout.height > 200.);
-        assert!(layout.items.iter().any(|i| matches!(i, Item::Section { .. })));
+        assert!(layout
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Section { .. })));
         let narrow = layout_doc(&doc, 140., None);
         assert!(narrow.height > layout.height);
         // Two-column rows share width with a fixed gap and stay inside the column.
@@ -2805,6 +2832,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn max_scroll_tracks_content_and_viewport_height() {
         let l = layout_at(800., 500., false);
         let mut state = InfoState::default();
@@ -2826,10 +2854,18 @@ mod tests {
     }
 
     fn push16(out: &mut Vec<u8>, little: bool, v: u16) {
-        out.extend_from_slice(&if little { v.to_le_bytes() } else { v.to_be_bytes() });
+        out.extend_from_slice(&if little {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        });
     }
     fn push32(out: &mut Vec<u8>, little: bool, v: u32) {
-        out.extend_from_slice(&if little { v.to_le_bytes() } else { v.to_be_bytes() });
+        out.extend_from_slice(&if little {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        });
     }
     fn rational(out: &mut Vec<u8>, little: bool, numerator: u32, denominator: u32) -> u32 {
         let at = out.len() as u32;
@@ -2853,7 +2889,7 @@ mod tests {
         out
     }
     fn patch_entry(
-        out: &mut Vec<u8>,
+        out: &mut [u8],
         pos: usize,
         little: bool,
         tag: u16,
@@ -2869,7 +2905,7 @@ mod tests {
         out[pos..pos + 12].copy_from_slice(&block);
     }
     fn patch_inline(
-        out: &mut Vec<u8>,
+        out: &mut [u8],
         pos: usize,
         little: bool,
         tag: u16,
@@ -2933,12 +2969,52 @@ mod tests {
         let alt_at = rational(&mut out, little, 4321, 100);
 
         patch_entry(&mut out, ifd0_entries, little, TAG_MAKE, 2, 8, make_at);
-        patch_entry(&mut out, ifd0_entries + 12, little, TAG_MODEL, 2, 5, model_at);
-        patch_entry(&mut out, ifd0_entries + 24, little, TAG_EXIF_IFD, 4, 1, exif_at);
-        patch_entry(&mut out, ifd0_entries + 36, little, TAG_GPS_IFD, 4, 1, gps_at);
+        patch_entry(
+            &mut out,
+            ifd0_entries + 12,
+            little,
+            TAG_MODEL,
+            2,
+            5,
+            model_at,
+        );
+        patch_entry(
+            &mut out,
+            ifd0_entries + 24,
+            little,
+            TAG_EXIF_IFD,
+            4,
+            1,
+            exif_at,
+        );
+        patch_entry(
+            &mut out,
+            ifd0_entries + 36,
+            little,
+            TAG_GPS_IFD,
+            4,
+            1,
+            gps_at,
+        );
 
-        patch_entry(&mut out, exif_entries, little, TAG_EXPOSURE_TIME, 5, 1, exposure_at);
-        patch_entry(&mut out, exif_entries + 12, little, TAG_F_NUMBER, 5, 1, fnumber_at);
+        patch_entry(
+            &mut out,
+            exif_entries,
+            little,
+            TAG_EXPOSURE_TIME,
+            5,
+            1,
+            exposure_at,
+        );
+        patch_entry(
+            &mut out,
+            exif_entries + 12,
+            little,
+            TAG_F_NUMBER,
+            5,
+            1,
+            fnumber_at,
+        );
         patch_inline(
             &mut out,
             exif_entries + 24,
@@ -2948,7 +3024,15 @@ mod tests {
             1,
             inline_u16(little, 200),
         );
-        patch_entry(&mut out, exif_entries + 36, little, TAG_FOCAL_LENGTH, 5, 1, focal_at);
+        patch_entry(
+            &mut out,
+            exif_entries + 36,
+            little,
+            TAG_FOCAL_LENGTH,
+            5,
+            1,
+            focal_at,
+        );
         patch_inline(
             &mut out,
             exif_entries + 48,
@@ -2958,7 +3042,15 @@ mod tests {
             1,
             inline_u16(little, 35),
         );
-        patch_entry(&mut out, exif_entries + 60, little, TAG_LENS_MODEL, 2, 14, lens_at);
+        patch_entry(
+            &mut out,
+            exif_entries + 60,
+            little,
+            TAG_LENS_MODEL,
+            2,
+            14,
+            lens_at,
+        );
 
         patch_inline(
             &mut out,

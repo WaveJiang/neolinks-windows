@@ -27,16 +27,25 @@ pub(super) const READY: u32 = WM_APP + 20;
 pub(super) const TIMER: usize = 14;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const AUTO_CHECK_INTERVAL: u64 = 3600;
-fn now_seconds() -> Option<u64> { SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|t| t.as_secs()) }
+fn now_seconds() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|t| t.as_secs())
+}
 fn check_stamp() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p| p.join("NeoLinks/WindowsViewer/update-last-check.txt"))
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("NeoLinks/WindowsViewer/update-last-check.txt"))
 }
 fn auto_due(last: Option<u64>, now: u64) -> bool {
     last.is_none_or(|t| t > now || now - t >= AUTO_CHECK_INTERVAL)
 }
 fn remember_checked() {
     if let (Some(path), Some(now)) = (check_stamp(), now_seconds()) {
-        if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let _ = fs::write(path, now.to_string());
     }
 }
@@ -223,7 +232,9 @@ pub(super) unsafe fn check(hwnd: HWND, cell: &RefCell<App>) {
 }
 
 pub(super) unsafe fn check_automatically(hwnd: HWND, cell: &RefCell<App>) {
-    let last = check_stamp().and_then(|p| fs::read_to_string(p).ok()).and_then(|s| s.trim().parse().ok());
+    let last = check_stamp()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse().ok());
     if now_seconds().is_some_and(|now| auto_due(last, now)) {
         start(hwnd, cell, UPDATE_CHECKING, false, check_release);
     }
@@ -267,10 +278,14 @@ pub(super) unsafe fn complete(hwnd: HWND, cell: &RefCell<App>) {
         (m.lang, interactive, result)
     };
     redraw(hwnd);
-    if matches!(&reply, Ok(Reply::Current | Reply::Offer(_))) { remember_checked(); }
+    if matches!(&reply, Ok(Reply::Current | Reply::Offer(_))) {
+        remember_checked();
+    }
     // On startup, current versions and network/errors are silent; a verified
     // newer release is the only automatic prompt. The manual entry always reports.
-    if !show_result(interactive, &reply) { return; }
+    if !show_result(interactive, &reply) {
+        return;
+    }
     let title = HSTRING::from(UPDATE_CHECK[lang]);
     let confirm = |text: String| {
         MessageBoxW(
@@ -337,7 +352,12 @@ mod tests {
         assert!(!auto_due(Some(10), 3609));
         assert!(auto_due(Some(10), 3610));
         assert!(auto_due(Some(500), 300));
-        for result in [Ok(Reply::Current), Err(Failure::Network), Err(Failure::Invalid), Err(Failure::Disk)] {
+        for result in [
+            Ok(Reply::Current),
+            Err(Failure::Network),
+            Err(Failure::Invalid),
+            Err(Failure::Disk),
+        ] {
             assert!(!show_result(false, &result));
             assert!(show_result(true, &result));
         }

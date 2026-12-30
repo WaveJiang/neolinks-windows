@@ -74,7 +74,7 @@ fn write_dib(p: &Pixels, out: &mut [u8]) {
     };
     pixels.copy_from_slice(&p.data);
     // Convert premultiplied BGRA to straight alpha for the clipboard.
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = pixel[3] as u32;
         if alpha > 0 && alpha < 255 {
             for c in &mut pixel[..3] {

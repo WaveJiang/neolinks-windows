@@ -204,7 +204,7 @@ pub fn layout(w: f32, zoomed: bool, metrics: CaptionMetrics) -> CaptionLayout {
         candidates.push((false, false, false));
     }
 
-    let desired_title = metrics.file.max(0.).min(TITLE_COMFORT);
+    let desired_title = metrics.file.clamp(0., TITLE_COMFORT);
     let mut chosen = (false, false, false);
     let mut used = 0.;
     let mut found = false;
@@ -325,7 +325,11 @@ unsafe fn glyph(painter: &Painter, button: CaptionButton, color: u32, dpi: f32) 
     let Point(cx, cy) = button.rect.center();
     let physical_stroke = dpi.round().max(1.);
     let stroke = physical_stroke / dpi;
-    let offset = if physical_stroke as u32 % 2 == 1 { 0.5 } else { 0. };
+    let offset = if physical_stroke as u32 % 2 == 1 {
+        0.5
+    } else {
+        0.
+    };
     // Snap every endpoint, not only the center, so horizontal and vertical
     // strokes stay sharp at 100%, 125%, 150% and 200% display scaling.
     let align = |v: f32| ((v * dpi - offset).round() + offset) / dpi;
@@ -336,7 +340,12 @@ unsafe fn glyph(painter: &Painter, button: CaptionButton, color: u32, dpi: f32) 
         CaptionAction::Fullscreen => {
             // Four corner strokes distinguish borderless fullscreen from maximize.
             let (l, t, r, b) = (cx - 5., cy - 5., cx + 5., cy + 5.);
-            for (x, y, dx, dy) in [(l,t,3.,3.),(r,t,-3.,3.),(l,b,3.,-3.),(r,b,-3.,-3.)] {
+            for (x, y, dx, dy) in [
+                (l, t, 3., 3.),
+                (r, t, -3., 3.),
+                (l, b, 3., -3.),
+                (r, b, -3., -3.),
+            ] {
                 line(x, y, x + dx, y);
                 line(x, y, x, y + dy);
             }
@@ -425,7 +434,10 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
     painter.draw_logo(caption.logo.x, caption.logo.y, caption.logo.width);
     if file.is_empty() && caption.title.width >= 28. {
         painter.draw_wordmark(
-            caption.title.x, caption.title.y, caption.title.width, caption.title.height,
+            caption.title.x,
+            caption.title.y,
+            caption.title.width,
+            caption.title.height,
         );
     } else if caption.title.width > 0.5 {
         painter.caption_text(
@@ -711,7 +723,10 @@ mod tests {
         let max_x = 560. - BUTTON_WIDTH * 1.5;
         let min_x = 560. - BUTTON_WIDTH * 2.5;
         let close_x = 560. - BUTTON_WIDTH / 2.;
-        assert_eq!(button_at(560., false, Point(full_x, 0.)), Some(CaptionAction::Fullscreen));
+        assert_eq!(
+            button_at(560., false, Point(full_x, 0.)),
+            Some(CaptionAction::Fullscreen)
+        );
         let p = Point(max_x, HEIGHT / 2.);
         assert_eq!(button_at(560., false, p), Some(CaptionAction::Maximize));
         assert_eq!(button_at(560., true, p), Some(CaptionAction::Restore));

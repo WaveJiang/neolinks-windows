@@ -20,13 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::{Interface, HSTRING, Result},
-    Win32::{
-        Foundation::*,
-        Graphics::Imaging::*,
-        System::Com::*,
-        UI::WindowsAndMessaging::*,
-    },
+    core::{Interface, Result, HSTRING},
+    Win32::{Foundation::*, Graphics::Imaging::*, System::Com::*, UI::WindowsAndMessaging::*},
 };
 
 pub const READY: u32 = WM_APP + 12;
@@ -46,22 +41,12 @@ pub struct Reply {
     pub live_checked: bool,
 }
 
+#[derive(Default)]
 struct Plan {
     gen: u64,
     id: u64,
     paths: Vec<PathBuf>,
     closed: bool,
-}
-
-impl Default for Plan {
-    fn default() -> Self {
-        Self {
-            gen: 0,
-            id: 0,
-            paths: Vec::new(),
-            closed: false,
-        }
-    }
 }
 
 pub struct Worker {
@@ -139,12 +124,12 @@ fn scaled_size(w: u32, h: u32) -> (u32, u32) {
         return (w, h);
     }
     if w >= h {
-        let th = ((u64::from(h) * u64::from(THUMB_EDGE) + u64::from(w) / 2) / u64::from(w))
-            .max(1) as u32;
+        let th = ((u64::from(h) * u64::from(THUMB_EDGE) + u64::from(w) / 2) / u64::from(w)).max(1)
+            as u32;
         (THUMB_EDGE, th)
     } else {
-        let tw = ((u64::from(w) * u64::from(THUMB_EDGE) + u64::from(h) / 2) / u64::from(h))
-            .max(1) as u32;
+        let tw = ((u64::from(w) * u64::from(THUMB_EDGE) + u64::from(h) / 2) / u64::from(h)).max(1)
+            as u32;
         (tw, THUMB_EDGE)
     }
 }
@@ -180,7 +165,7 @@ unsafe fn decode_thumbnail(path: &Path) -> Result<Pixels> {
         8 => WICBitmapTransformRotate270,
         _ => WICBitmapTransformRotate0,
     };
-    let swaps = matches!(exif, 5 | 6 | 7 | 8);
+    let swaps = matches!(exif, 5..=8);
     let (ow, oh) = if swaps { (h, w) } else { (w, h) };
     let (tw, th) = scaled_size(ow, oh);
     // Scale while still reading the native frame, then rotate the small
@@ -190,7 +175,12 @@ unsafe fn decode_thumbnail(path: &Path) -> Result<Pixels> {
         WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)?;
     if (pre_w, pre_h) != (w, h) {
         let scaler = f.CreateBitmapScaler()?;
-        scaler.Initialize(&source, pre_w, pre_h, WICBitmapInterpolationModeHighQualityCubic)?;
+        scaler.Initialize(
+            &source,
+            pre_w,
+            pre_h,
+            WICBitmapInterpolationModeHighQualityCubic,
+        )?;
         source = scaler.cast()?;
     }
     if transform != WICBitmapTransformRotate0 {
@@ -200,11 +190,7 @@ unsafe fn decode_thumbnail(path: &Path) -> Result<Pixels> {
     }
     let mut data = vec![0; (tw * th * 4) as usize];
     source.CopyPixels(std::ptr::null(), tw * 4, &mut data)?;
-    Ok(Pixels {
-        w: tw,
-        h: th,
-        data,
-    })
+    Ok(Pixels { w: tw, h: th, data })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +313,7 @@ fn visible_now(shared: &Arc<(Mutex<Plan>, Condvar)>, path: &Path) -> bool {
 
 /// Send only if this generation and path are still current. The plan lock is
 /// held across channel send so a newer request cannot race an obsolete reply.
+#[allow(clippy::too_many_arguments)]
 fn deliver(
     shared: &Arc<(Mutex<Plan>, Condvar)>,
     results: &Sender<Reply>,
@@ -588,10 +575,8 @@ mod tests {
     const VIDEO: &[u8] = include_bytes!("../tests/fixtures/sdr_avc.mp4");
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "neolinks-thumbs-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("neolinks-thumbs-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -629,8 +614,7 @@ mod tests {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
         }
-        let thumb = unsafe { decode_thumbnail(Path::new("tests/fixtures/pattern.jpg")) }
-            .unwrap();
+        let thumb = unsafe { decode_thumbnail(Path::new("tests/fixtures/pattern.jpg")) }.unwrap();
         assert_eq!((thumb.w, thumb.h), (192, 182));
         assert_eq!(thumb.data.len(), 192 * 182 * 4);
 
@@ -777,10 +761,7 @@ mod tests {
             })
             .expect("negative probe reply");
         assert!(probe.0 > cover_index);
-        assert!(Arc::ptr_eq(
-            &cover_pixels,
-            probe.1.pixels.as_ref().unwrap()
-        ));
+        assert!(Arc::ptr_eq(&cover_pixels, probe.1.pixels.as_ref().unwrap()));
     }
 
     #[test]
@@ -804,7 +785,11 @@ mod tests {
         assert_eq!(cache.get(&path, &with_sidecar), None);
 
         for i in 0..10 {
-            cache.insert(PathBuf::from(format!("item-{i}")), no_sidecar.clone(), i % 2 == 0);
+            cache.insert(
+                PathBuf::from(format!("item-{i}")),
+                no_sidecar.clone(),
+                i % 2 == 0,
+            );
         }
         assert_eq!(cache.len(), 4);
         let _ = fs::remove_dir_all(dir);

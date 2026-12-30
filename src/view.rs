@@ -105,7 +105,6 @@ impl View {
         self.pan.0 = self.pan.0.clamp(-dx, dx);
         self.pan.1 = self.pan.1.clamp(-dy, dy);
     }
-
 }
 
 /// Continuous wheel motion in log-scale space. Each notch changes the target by
@@ -124,10 +123,16 @@ struct ZoomSegment {
 }
 impl ZoomMotion {
     const DURATION_MS: f32 = 145.;
-    pub fn active(&self) -> bool { self.motion.is_some() }
-    pub fn cancel(&mut self) { self.motion = None; }
+    pub fn active(&self) -> bool {
+        self.motion.is_some()
+    }
+    pub fn cancel(&mut self) {
+        self.motion = None;
+    }
     pub fn wheel(&mut self, view: &mut View, steps: f32, anchor: Point, now: Instant) {
-        if view.size.0 <= 0. || !steps.is_finite() || steps == 0. { return; }
+        if view.size.0 <= 0. || !steps.is_finite() || steps == 0. {
+            return;
+        }
         self.step(view, now);
         let from = view.scale();
         let base = self.motion.map_or(from, |m| m.target);
@@ -136,10 +141,18 @@ impl ZoomMotion {
             self.cancel();
             return;
         }
-        self.motion = Some(ZoomSegment { from, target, anchor, started: now, reset_at_end: false });
+        self.motion = Some(ZoomSegment {
+            from,
+            target,
+            anchor,
+            started: now,
+            reset_at_end: false,
+        });
     }
     pub fn double_click(&mut self, view: &mut View, anchor: Point, now: Instant) {
-        if view.size.0 <= 0. { return; }
+        if view.size.0 <= 0. {
+            return;
+        }
         self.step(view, now);
         let from = view.scale();
         let intended = self.motion.map_or(from, |m| m.target);
@@ -147,25 +160,44 @@ impl ZoomMotion {
         fitted.reset();
         let fit = fitted.scale();
         let reset_at_end = intended > fit * 1.01;
-        let target = if reset_at_end { fit } else { (fit * 2.5).clamp(0.01, 32.) };
+        let target = if reset_at_end {
+            fit
+        } else {
+            (fit * 2.5).clamp(0.01, 32.)
+        };
         if (target / from - 1.).abs() < 0.00001 {
-            if reset_at_end { view.reset(); }
+            if reset_at_end {
+                view.reset();
+            }
             self.cancel();
             return;
         }
-        self.motion = Some(ZoomSegment { from, target, anchor, started: now, reset_at_end });
+        self.motion = Some(ZoomSegment {
+            from,
+            target,
+            anchor,
+            started: now,
+            reset_at_end,
+        });
     }
     pub fn step(&mut self, view: &mut View, now: Instant) -> bool {
         let Some(m) = self.motion else { return false };
-        let t = (now.saturating_duration_since(m.started).as_secs_f32() * 1000. / Self::DURATION_MS).clamp(0., 1.);
+        let t = (now.saturating_duration_since(m.started).as_secs_f32() * 1000.
+            / Self::DURATION_MS)
+            .clamp(0., 1.);
         if t >= 1. {
             view.zoom(m.target, m.anchor);
-            if m.reset_at_end { view.reset(); }
+            if m.reset_at_end {
+                view.reset();
+            }
             self.cancel();
         } else if t > 0. {
             // Ease out without overshoot and interpolate multiplicative scale.
             let progress = 1. - (1. - t).powi(3);
-            view.zoom((m.from.ln() + (m.target.ln() - m.from.ln()) * progress).exp(), m.anchor);
+            view.zoom(
+                (m.from.ln() + (m.target.ln() - m.from.ln()) * progress).exp(),
+                m.anchor,
+            );
         }
         self.active()
     }
@@ -199,7 +231,11 @@ impl ChromeMode {
         matches!(self, Self::Visible)
     }
     pub fn target(self) -> f32 {
-        if self.interactive() { 1. } else { 0. }
+        if self.interactive() {
+            1.
+        } else {
+            0.
+        }
     }
 }
 
@@ -306,7 +342,10 @@ pub fn window_title(file: &str, dims: Option<(u32, u32)>, index: usize, total: u
     if let Some((w, h)) = dims {
         name.push_str(&format!("    {w} × {h}"));
     }
-    format!("{name}    {} / {total}    —    NeoLinks", index.min(total - 1) + 1)
+    format!(
+        "{name}    {} / {total}    —    NeoLinks",
+        index.min(total - 1) + 1
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -372,7 +411,11 @@ impl Action {
     }
     pub fn label(self, lang: usize, full: bool, dark: bool) -> String {
         let (name, key) = self.caption(lang, full, dark);
-        if key.is_empty() { name.into() } else { format!("{name}   {key}") }
+        if key.is_empty() {
+            name.into()
+        } else {
+            format!("{name}   {key}")
+        }
     }
 }
 
@@ -402,7 +445,10 @@ pub struct Toolbar {
 
 impl Toolbar {
     pub fn contains(&self, Point(x, y): Point) -> bool {
-        x >= self.left && x <= self.left + self.width && y >= self.top && y <= self.top + self.height
+        x >= self.left
+            && x <= self.left + self.width
+            && y >= self.top
+            && y <= self.top + self.height
     }
 }
 
@@ -430,15 +476,30 @@ impl Layout {
     /// Windowed photographs live above a separate bottom dock, not underneath
     /// its controls. Fullscreen retains every pixel of the available canvas.
     pub fn photo_bottom(self, film_progress: f32) -> f32 {
-        if self.full || self.empty { return self.h; }
+        if self.full || self.empty {
+            return self.h;
+        }
         let film = if self.multiple && film_progress > 0. {
-            crate::filmstrip::STRIP_GAP + crate::filmstrip::STRIP_HEIGHT * film_progress.clamp(0., 1.)
-        } else { 0. };
+            crate::filmstrip::STRIP_GAP
+                + crate::filmstrip::STRIP_HEIGHT * film_progress.clamp(0., 1.)
+        } else {
+            0.
+        };
         (self.h - BAR - film).max(self.caption_height() + 1.)
     }
     pub fn bottom_chrome_near(self, p: Point, film_open: bool) -> bool {
-        !self.full || (p.0 >= self.left && p.0 <= self.w && p.1 <= self.h
-            && p.1 >= self.h - BAR - if film_open { crate::filmstrip::STRIP_HEIGHT + crate::filmstrip::STRIP_GAP + 12. } else { 12. })
+        !self.full
+            || (p.0 >= self.left
+                && p.0 <= self.w
+                && p.1 <= self.h
+                && p.1
+                    >= self.h
+                        - BAR
+                        - if film_open {
+                            crate::filmstrip::STRIP_HEIGHT + crate::filmstrip::STRIP_GAP + 12.
+                        } else {
+                            12.
+                        })
     }
     pub fn content_width(self) -> f32 {
         (self.w - self.left).max(0.)
@@ -460,7 +521,12 @@ impl Layout {
     }
     pub fn folder(self) -> Button {
         let start = self.start();
-        Button { action: OpenFolder, y: start.y + 48., height: 34., ..start }
+        Button {
+            action: OpenFolder,
+            y: start.y + 48.,
+            height: 34.,
+            ..start
+        }
     }
     pub fn live(self) -> Button {
         Button {
@@ -549,8 +615,11 @@ impl Layout {
         (self.h + self.caption_height()) / 2.
     }
     pub fn edge_near(self, Point(x, y): Point) -> bool {
-        let width = (self.content_width() * 0.16).clamp(90., 140.).min(self.content_width() * 0.25);
-        self.multiple && !self.empty
+        let width = (self.content_width() * 0.16)
+            .clamp(90., 140.)
+            .min(self.content_width() * 0.25);
+        self.multiple
+            && !self.empty
             && y >= self.caption_height() + EDGE_TOP_GUARD
             && y <= self.h - EDGE_BOTTOM_GUARD
             && ((x >= self.left && x <= self.left + width) || (x >= self.w - width && x <= self.w))
@@ -576,9 +645,15 @@ impl Layout {
     pub fn edge_hit(self, p: Point) -> Option<Action> {
         self.edge(p).map(|b| b.action)
     }
-    pub fn fullscreen_exit(self, Point(x,y): Point) -> Option<Button> {
-        (self.full && !self.empty && x >= self.w - 100. && x <= self.w && y >= 0. && y <= 96.)
-            .then_some(Button { action: Full, x: self.w - 30., y: 30., width: 40., height: 40. })
+    pub fn fullscreen_exit(self, Point(x, y): Point) -> Option<Button> {
+        (self.full && !self.empty && x >= self.w - 100. && x <= self.w && (0. ..=96.).contains(&y))
+            .then_some(Button {
+                action: Full,
+                x: self.w - 30.,
+                y: 30.,
+                width: 40.,
+                height: 40.,
+            })
     }
 
     pub fn hit(self, p: Point) -> Option<Action> {
@@ -586,10 +661,14 @@ impl Layout {
             return None;
         }
         if self.empty {
-            return [self.start(), self.folder()].into_iter()
-                .find(|b| b.contains(p)).map(|b| b.action);
+            return [self.start(), self.folder()]
+                .into_iter()
+                .find(|b| b.contains(p))
+                .map(|b| b.action);
         }
-        if self.fullscreen_exit(p).is_some_and(|b| b.contains(p)) { return Some(Full); }
+        if self.fullscreen_exit(p).is_some_and(|b| b.contains(p)) {
+            return Some(Full);
+        }
         if let Some(action) = self.edge_hit(p) {
             return Some(action);
         }
@@ -628,7 +707,6 @@ mod tests {
             chrome_after_move(ChromeMode::AutoHidden, true),
             ChromeMode::Visible
         );
-
     }
     #[test]
     fn pressed_icon_scale_is_084_without_changing_hit_geometry() {
@@ -640,7 +718,7 @@ mod tests {
             empty: false,
             multiple: true,
 
-        left: 0.,
+            left: 0.,
         };
         for b in l.toolbar().buttons {
             assert_eq!(l.hit(Point(b.x, b.y)), Some(b.action));
@@ -671,7 +749,10 @@ mod tests {
     #[test]
     fn live_badge_plays_mobile_timeline_once_and_stops() {
         let start = live_badge_pose(0.);
-        assert_eq!((start.open, start.dots, start.spin, start.fill), (0., 0., 0., 1.));
+        assert_eq!(
+            (start.open, start.dots, start.spin, start.fill),
+            (0., 0., 0., 1.)
+        );
         let ring = live_badge_pose(260.);
         assert_eq!(ring.open, 1.);
         assert_eq!(ring.fill, 0.);
@@ -694,7 +775,11 @@ mod tests {
     #[test]
     fn wheel_zoom_interpolates_and_accumulates_exact_notches() {
         use std::time::Duration;
-        let mut v = View { viewport: Point(800., 600.), size: Point(2400., 1800.), ..Default::default() };
+        let mut v = View {
+            viewport: Point(800., 600.),
+            size: Point(2400., 1800.),
+            ..Default::default()
+        };
         v.zoom(1., v.center());
         let mut z = ZoomMotion::default();
         let start = Instant::now();
@@ -733,7 +818,11 @@ mod tests {
     #[test]
     fn double_click_zoom_returns_to_fit_even_after_wheel() {
         use std::time::Duration;
-        let mut v = View { viewport: Point(800., 600.), size: Point(2400., 1800.), ..Default::default() };
+        let mut v = View {
+            viewport: Point(800., 600.),
+            size: Point(2400., 1800.),
+            ..Default::default()
+        };
         let fit = v.scale();
         let mut z = ZoomMotion::default();
         let a = Point(570., 290.);
@@ -831,10 +920,7 @@ mod tests {
         assert_eq!(Theme::Light.toggled(), Theme::Dark);
         assert_eq!(Theme::Dark.toggled(), Theme::Light);
         assert!(Theme::Dark.dark() && !Theme::Light.dark());
-        assert_ne!(
-            Theme.label(0, false, false),
-            Theme.label(0, false, true)
-        );
+        assert_ne!(Theme.label(0, false, false), Theme.label(0, false, true));
         for lang in [0, 1] {
             for dark in [false, true] {
                 assert!(!Theme.label(lang, false, dark).is_empty());
@@ -856,7 +942,7 @@ mod tests {
                 empty: false,
                 multiple: true,
 
-            left: 0.,
+                left: 0.,
             };
             let tb = l.toolbar();
             assert!(tb.left >= 0. && tb.left + tb.width <= w);
@@ -873,17 +959,10 @@ mod tests {
                 assert!(b.x + b.width / 2. <= tb.left + tb.width + 0.01);
                 assert!(b.x - b.width / 2. >= last_right);
                 last_right = b.x + b.width / 2.;
-                let actual = tb
-                    .buttons
-                    .iter()
-                    .find(|b| b.action == Actual)
-                    .unwrap();
+                let actual = tb.buttons.iter().find(|b| b.action == Actual).unwrap();
                 assert_eq!(actual.width, if compact { 54. } else { 60. });
                 assert_eq!(l.hit(Point(b.x, b.y)), Some(b.action));
-                assert_ne!(
-                    l.hit(Point(b.x, b.y - b.height / 2. - 3.)),
-                    Some(b.action)
-                );
+                assert_ne!(l.hit(Point(b.x, b.y - b.height / 2. - 3.)), Some(b.action));
                 for lang in [0, 1] {
                     assert!(!b.action.label(lang, false, false).is_empty());
                     assert!(!b.action.label(lang, true, true).is_empty());
@@ -905,7 +984,7 @@ mod tests {
             empty: false,
             multiple: false,
 
-        left: 0.,
+            left: 0.,
         };
         for b in single.toolbar().buttons {
             match b.action {
@@ -924,7 +1003,7 @@ mod tests {
                 empty: false,
                 multiple: true,
 
-            left: 0.,
+                left: 0.,
             };
             let tb = l.toolbar();
             assert_eq!(tb.buttons[0].action, Open);
@@ -954,7 +1033,7 @@ mod tests {
             empty: false,
             multiple: true,
 
-        left: 0.,
+            left: 0.,
         };
         let b = Layout {
             w: 800.,
@@ -963,7 +1042,7 @@ mod tests {
             empty: false,
             multiple: true,
 
-        left: 0.,
+            left: 0.,
         };
         let a_buttons = a.toolbar().buttons;
         let b_buttons = b.toolbar().buttons;
@@ -972,10 +1051,7 @@ mod tests {
             assert_eq!(x.x, y.x);
             assert_eq!(x.width, y.width);
         }
-        let actual = a_buttons
-            .iter()
-            .find(|b| b.action == Actual)
-            .unwrap();
+        let actual = a_buttons.iter().find(|b| b.action == Actual).unwrap();
         assert_eq!(actual.width, 60.);
         assert_eq!(a.toolbar().buttons[0].y, a.h - BAR / 2.);
         assert_eq!(b.toolbar().buttons[0].y, b.h - BAR / 2.);
@@ -989,7 +1065,7 @@ mod tests {
             empty: false,
             multiple: true,
 
-        left: 0.,
+            left: 0.,
         };
         let cy = l.edge_center_y();
         assert_eq!(cy, (600. + caption::HEIGHT) / 2.);
@@ -1032,7 +1108,7 @@ mod tests {
             empty: false,
             multiple: true,
 
-        left: 0.,
+            left: 0.,
         };
         let full = Layout {
             full: true,
@@ -1050,9 +1126,16 @@ mod tests {
         let start = windowed.start();
         assert!(start.y > 600. / 2. + 58.);
         assert_eq!(full.start().y, 300. + 58.);
-        assert!(windowed.toolbar().buttons.iter().all(|b| b.y > caption::HEIGHT + 100.));
+        assert!(windowed
+            .toolbar()
+            .buttons
+            .iter()
+            .all(|b| b.y > caption::HEIGHT + 100.));
         // Nothing in the title strip belongs to the photo/toolbar controls.
-        assert_eq!(windowed.hit(Point(windowed.live().x, caption::HEIGHT - 1.)), None);
+        assert_eq!(
+            windowed.hit(Point(windowed.live().x, caption::HEIGHT - 1.)),
+            None
+        );
         assert!(full.live().contains(Point(full.live().x, 30.)));
         assert_eq!(full.caption_height(), 0.);
     }
@@ -1070,11 +1153,15 @@ mod tests {
         assert!(toolbar.left >= wide.left);
         assert!(toolbar.left + toolbar.width <= wide.w + 0.001);
         assert!((toolbar.width - 551.).abs() < 0.001);
-        let prev = wide.edge(Point(wide.left + 20., wide.edge_center_y())).unwrap();
+        let prev = wide
+            .edge(Point(wide.left + 20., wide.edge_center_y()))
+            .unwrap();
         assert_eq!(prev.action, Prev);
         assert!(prev.x - prev.width / 2. >= wide.left);
         assert!(wide.edge(Point(100., wide.edge_center_y())).is_none());
-        let next = wide.edge(Point(wide.w - 20., wide.edge_center_y())).unwrap();
+        let next = wide
+            .edge(Point(wide.w - 20., wide.edge_center_y()))
+            .unwrap();
         assert_eq!(next.action, Next);
         assert_eq!(wide.live().x, wide.left + 58.);
         assert!(!wide.edge_near(Point(wide.left - 20., wide.edge_center_y())));
@@ -1098,13 +1185,27 @@ mod tests {
         };
         let tb = narrow.toolbar();
         assert!(tb.left >= narrow.left);
-        assert_eq!(tb.buttons.iter().map(|b| b.action).collect::<Vec<_>>(),
-            [Prev, Next, Actual, Fit, More]);
+        assert_eq!(
+            tb.buttons.iter().map(|b| b.action).collect::<Vec<_>>(),
+            [Prev, Next, Actual, Fit, More]
+        );
         for width in [200., 396.9, 397., 550.9, 551., 800.] {
-            let l = Layout { w: narrow.left + width, ..narrow };
+            let l = Layout {
+                w: narrow.left + width,
+                ..narrow
+            };
             let bar = l.toolbar();
             assert!(bar.left >= l.left && bar.left + bar.width <= l.w);
-            assert_eq!(bar.width, if width < 397. { 190. } else if width < 551. { 397. } else { 551. });
+            assert_eq!(
+                bar.width,
+                if width < 397. {
+                    190.
+                } else if width < 551. {
+                    397.
+                } else {
+                    551.
+                }
+            );
             for b in bar.buttons {
                 assert_eq!(l.hit(Point(b.x, b.y)), Some(b.action));
             }
@@ -1125,7 +1226,7 @@ mod tests {
                 empty: true,
                 multiple: false,
 
-            left: 0.,
+                left: 0.,
             };
             let start = l.start();
             assert_eq!(l.hit(Point(start.x, start.y)), Some(Open));
@@ -1138,10 +1239,7 @@ mod tests {
             assert!(live.x - live.width / 2. >= 0.);
             assert!(live.y - live.height / 2. >= 0.);
             assert!(live.contains(Point(live.x, live.y)));
-            assert_eq!(
-                l.hit(Point(start.x - start.width / 2. - 2., start.y)),
-                None
-            );
+            assert_eq!(l.hit(Point(start.x - start.width / 2. - 2., start.y)), None);
         }
     }
 }
@@ -1151,7 +1249,14 @@ mod dock_tests {
     use super::*;
     #[test]
     fn windowed_dock_never_covers_fitted_photo() {
-        let l = Layout { w: 1200., h: 800., full: false, empty: false, multiple: true, left: 0. };
+        let l = Layout {
+            w: 1200.,
+            h: 800.,
+            full: false,
+            empty: false,
+            multiple: true,
+            left: 0.,
+        };
         assert!(l.photo_bottom(0.) <= l.toolbar().top);
         let strip = crate::filmstrip::layout(l, 10, 0.);
         for progress in [0.1, 0.5, 0.9, 1.] {
@@ -1160,9 +1265,9 @@ mod dock_tests {
         }
         let full = Layout { full: true, ..l };
         assert_eq!(full.photo_bottom(1.), full.h);
-        assert!(!full.bottom_chrome_near(Point(600.,400.), true));
-        assert!(full.bottom_chrome_near(Point(600.,790.), true));
-        assert!(full.bottom_chrome_near(Point(600.,660.), true));
-        assert!(!full.bottom_chrome_near(Point(600.,660.), false));
+        assert!(!full.bottom_chrome_near(Point(600., 400.), true));
+        assert!(full.bottom_chrome_near(Point(600., 790.), true));
+        assert!(full.bottom_chrome_near(Point(600., 660.), true));
+        assert!(!full.bottom_chrome_near(Point(600., 660.), false));
     }
 }

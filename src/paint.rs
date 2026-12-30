@@ -3,7 +3,10 @@ use crate::{
         BackdropView, Drawable, GlassKey, GlassRect, GlassSpec, SourceId, FROSTED_BLUR_SIGMA,
         FROSTED_WARP_LOGICAL, LENS_BLUR_SIGMA, LENS_WARP_LOGICAL,
     },
-    photos, strings::*, view::*, Model,
+    photos,
+    strings::*,
+    view::*,
+    Model,
 };
 use std::{
     collections::HashMap,
@@ -167,10 +170,7 @@ fn figure(sink: &ID2D1GeometrySink, pts: &[(f32, f32)], closed: bool) -> Result<
         return Ok(());
     }
     unsafe {
-        sink.BeginFigure(
-            Vector2::new(pts[0].0, pts[0].1),
-            D2D1_FIGURE_BEGIN_HOLLOW,
-        );
+        sink.BeginFigure(Vector2::new(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
         for &(x, y) in &pts[1..] {
             sink.AddLine(Vector2::new(x, y));
         }
@@ -296,16 +296,7 @@ fn make_icons(factory: &ID2D1Factory) -> Result<Vec<ID2D1PathGeometry>> {
     })?;
     let film = path(factory, |s| {
         // Linear film strip: outer rounded frame, inner rails and sprocket holes.
-        figure(
-            s,
-            &[
-                (-8., -6.),
-                (8., -6.),
-                (8., 6.),
-                (-8., 6.),
-            ],
-            true,
-        )?;
+        figure(s, &[(-8., -6.), (8., -6.), (8., 6.), (-8., 6.)], true)?;
         for x in [-5., 5.] {
             figure(s, &[(x, -6.), (x, 6.)], false)?;
         }
@@ -352,9 +343,17 @@ fn action_icon(action: Action, full: bool, dark: bool) -> Option<usize> {
         Action::Theme if dark => Some(I_SUN),
         Action::Theme => Some(I_MOON),
         Action::Info => Some(I_INFO),
-        Action::Live | Action::Mute | Action::Gif | Action::Actual | Action::More
-        | Action::CopyImage | Action::OpenFolder | Action::Sort
-        | Action::CopyName | Action::CopyPath | Action::RevealFile => None,
+        Action::Live
+        | Action::Mute
+        | Action::Gif
+        | Action::Actual
+        | Action::More
+        | Action::CopyImage
+        | Action::OpenFolder
+        | Action::Sort
+        | Action::CopyName
+        | Action::CopyPath
+        | Action::RevealFile => None,
     }
 }
 
@@ -392,7 +391,11 @@ pub(crate) fn frosted_tint(dark: bool) -> (u32, f32) {
 
 fn canvas_rgb(l: Layout, p: &Palette) -> [u8; 3] {
     let c = if l.full { p.backdrop } else { p.canvas };
-    [((c >> 16) & 255) as u8, ((c >> 8) & 255) as u8, (c & 255) as u8]
+    [
+        ((c >> 16) & 255) as u8,
+        ((c >> 8) & 255) as u8,
+        (c & 255) as u8,
+    ]
 }
 
 fn backdrop_source(m: &Model) -> (SourceId, Option<Drawable<'_>>) {
@@ -526,24 +529,58 @@ impl Painter {
             fonts.push(font);
         }
         let tip_font = dw.CreateTextFormat(
-            w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL, 11.5, w!("zh-CN"),
+            w!("Segoe UI"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            11.5,
+            w!("zh-CN"),
         )?;
         tip_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
         tip_font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         tip_font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         fonts.push(tip_font);
         for (size, weight, alignment) in [
-            (15.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING),
-            (12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING),
-            (11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING),
-            (13., DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING),
-            (10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER),
-            (12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING),
+            (
+                15.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            ),
+            (
+                12.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            ),
+            (
+                11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            ),
+            (
+                13.,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            ),
+            (
+                10.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            ),
+            (
+                12.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            ),
         ] {
             let font = dw.CreateTextFormat(
-                w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN"),
+                w!("Segoe UI"),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("zh-CN"),
             )?;
             font.SetTextAlignment(alignment)?;
             font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -583,11 +620,8 @@ impl Painter {
                 color: color_alpha(0xffffff, 0.035),
             },
         ];
-        let edge_stops = rt.CreateGradientStopCollection(
-            &edge_stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        )?;
+        let edge_stops =
+            rt.CreateGradientStopCollection(&edge_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
         let edge = rt.CreateLinearGradientBrush(
             &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: Vector2::new(0., 0.),
@@ -614,11 +648,8 @@ impl Painter {
                 color: color_alpha(0xffffff, 0.),
             },
         ];
-        let sheen_stops = rt.CreateGradientStopCollection(
-            &sheen_stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        )?;
+        let sheen_stops =
+            rt.CreateGradientStopCollection(&sheen_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
         let sheen = rt.CreateLinearGradientBrush(
             &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: Vector2::new(0., 0.),
@@ -645,11 +676,8 @@ impl Painter {
                 color: color_alpha(0x000000, 1.),
             },
         ];
-        let shade_stops = rt.CreateGradientStopCollection(
-            &shade_stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        )?;
+        let shade_stops =
+            rt.CreateGradientStopCollection(&shade_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
         let shade = rt.CreateLinearGradientBrush(
             &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: Vector2::new(0., 0.),
@@ -684,11 +712,8 @@ impl Painter {
                 color: color_alpha(0x000000, 0.),
             },
         ];
-        let shadow_stops = rt.CreateGradientStopCollection(
-            &shadow_stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        )?;
+        let shadow_stops =
+            rt.CreateGradientStopCollection(&shadow_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
         let shadow_edge = rt.CreateLinearGradientBrush(
             &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: Vector2::new(0., 0.),
@@ -773,6 +798,7 @@ impl Painter {
             text_tick: 0,
         })
     }
+    #[allow(clippy::too_many_arguments)]
     unsafe fn text_in(
         &self,
         s: &str,
@@ -796,6 +822,7 @@ impl Painter {
     unsafe fn text(&self, s: &str, x: f32, y: f32, width: f32, font: usize, c: u32) {
         self.text_in(s, x, y, width, 48., font, c);
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn text_scaled_in(
         &self,
         s: &str,
@@ -850,9 +877,16 @@ impl Painter {
             &self.brush,
         );
     }
-    pub(crate) unsafe fn stroke_alpha(&self, r: D2D_RECT_F, radius: f32, c: u32, a: f32, width: f32) {
+    pub(crate) unsafe fn stroke_alpha(
+        &self,
+        r: D2D_RECT_F,
+        radius: f32,
+        c: u32,
+        a: f32,
+        width: f32,
+    ) {
         self.brush.SetColor(&color_alpha(c, a * self.alpha));
-        let _ = self.rt.DrawRoundedRectangle(
+        self.rt.DrawRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: r,
                 radiusX: radius,
@@ -874,7 +908,7 @@ impl Painter {
             .PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     }
     pub(crate) unsafe fn pop_clip(&self) {
-        let _ = self.rt.PopAxisAlignedClip();
+        self.rt.PopAxisAlignedClip();
     }
     unsafe fn film_bitmap(
         &mut self,
@@ -883,15 +917,12 @@ impl Painter {
     ) -> Option<ID2D1Bitmap> {
         self.film_tick = self.film_tick.wrapping_add(1);
         let tick = self.film_tick;
-        let same = self
-            .film_bitmaps
-            .get(path)
-            .is_some_and(|entry| {
-                entry
-                    .pixels
-                    .upgrade()
-                    .is_some_and(|old| Arc::ptr_eq(&old, pixels))
-            });
+        let same = self.film_bitmaps.get(path).is_some_and(|entry| {
+            entry
+                .pixels
+                .upgrade()
+                .is_some_and(|old| Arc::ptr_eq(&old, pixels))
+        });
         if same {
             let entry = self.film_bitmaps.get_mut(path)?;
             entry.used = tick;
@@ -973,28 +1004,36 @@ impl Painter {
         self.rt.PushLayer(&params, None);
         drop(ManuallyDrop::take(&mut params.geometricMask));
         drop(ManuallyDrop::take(&mut params.opacityBrush));
-        let _ = self.rt.DrawBitmap(
+        self.rt.DrawBitmap(
             &bitmap,
             Some(&dest),
             1.,
             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
             Some(&source),
         );
-        let _ = self.rt.PopLayer();
+        self.rt.PopLayer();
         true
     }
-    pub(crate) unsafe fn icon_scaled(&self, kind: usize, x: f32, y: f32, c: u32, dpi: f32, scale: f32) {
+    pub(crate) unsafe fn icon_scaled(
+        &self,
+        kind: usize,
+        x: f32,
+        y: f32,
+        c: u32,
+        dpi: f32,
+        scale: f32,
+    ) {
         self.brush.SetColor(&color_alpha(c, self.alpha));
         self.rt.SetTransform(
             &(Matrix3x2::scale(scale, scale)
                 * Matrix3x2::translation(x, y)
                 * Matrix3x2::scale(dpi, dpi)),
         );
-        let _ = self
-            .rt
+        self.rt
             .DrawGeometry(&self.icons[kind], &self.brush, 1.6, Some(&self.stroke));
         self.rt.SetTransform(&Matrix3x2::scale(dpi, dpi));
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn line(
         &self,
         x1: f32,
@@ -1006,7 +1045,7 @@ impl Painter {
         width: f32,
     ) {
         self.brush.SetColor(&color_alpha(c, alpha * self.alpha));
-        let _ = self.rt.DrawLine(
+        self.rt.DrawLine(
             Vector2::new(x1, y1),
             Vector2::new(x2, y2),
             &self.brush,
@@ -1062,7 +1101,13 @@ impl Painter {
 
     /// Flat, square-ended title bar strokes, separate from rounded toolbar icons.
     pub(crate) unsafe fn caption_line(
-        &self, x1: f32, y1: f32, x2: f32, y2: f32, c: u32, width: f32,
+        &self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        c: u32,
+        width: f32,
     ) {
         self.brush.SetColor(&color_alpha(c, self.alpha));
         self.rt.DrawLine(
@@ -1079,12 +1124,18 @@ impl Painter {
             return 0.;
         }
         let text: Vec<u16> = s.encode_utf16().collect();
-        let Ok(layout) = self.dw.CreateTextLayout(&text, &self.fonts[font], 4096., 64.) else {
+        let Ok(layout) = self
+            .dw
+            .CreateTextLayout(&text, &self.fonts[font], 4096., 64.)
+        else {
             return 0.;
         };
         let mut metrics = DWRITE_TEXT_METRICS::default();
         if layout.GetMetrics(&mut metrics).is_ok() {
-            metrics.widthIncludingTrailingWhitespace.max(metrics.width).ceil()
+            metrics
+                .widthIncludingTrailingWhitespace
+                .max(metrics.width)
+                .ceil()
         } else {
             0.
         }
@@ -1178,6 +1229,7 @@ impl Painter {
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
         );
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn caption_text(
         &self,
         s: &str,
@@ -1214,6 +1266,7 @@ impl Painter {
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
         );
     }
+    #[allow(clippy::too_many_arguments)]
     unsafe fn text_in_alpha(
         &self,
         s: &str,
@@ -1237,7 +1290,7 @@ impl Painter {
     }
     unsafe fn glass_fill(&self, r: D2D_RECT_F, radius: f32, c: u32, a: f32) {
         self.brush.SetColor(&color_alpha(c, a));
-        let _ = self.rt.FillRoundedRectangle(
+        self.rt.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: r,
                 radiusX: radius,
@@ -1248,14 +1301,7 @@ impl Painter {
     }
     /// Top-biased sheen, soft bottom shade and a single vertical rim stroke.
     /// Called inside the pushed glass layer so fade opacity applies uniformly.
-    unsafe fn glass_material(
-        &self,
-        r: D2D_RECT_F,
-        radius: f32,
-        sheen: f32,
-        shade: f32,
-        rim: f32,
-    ) {
+    unsafe fn glass_material(&self, r: D2D_RECT_F, radius: f32, sheen: f32, shade: f32, rim: f32) {
         let shape = D2D1_ROUNDED_RECT {
             rect: r,
             radiusX: radius,
@@ -1268,7 +1314,7 @@ impl Painter {
             self.sheen
                 .SetEndPoint(Vector2::new(r.left + w * 0.46, r.bottom));
             self.sheen.SetOpacity(sheen);
-            let _ = self.rt.FillRoundedRectangle(&shape, &self.sheen);
+            self.rt.FillRoundedRectangle(&shape, &self.sheen);
         }
         if shade > 0. {
             self.shade
@@ -1276,7 +1322,7 @@ impl Painter {
             self.shade
                 .SetEndPoint(Vector2::new(r.left + w * 0.50, r.bottom));
             self.shade.SetOpacity(shade);
-            let _ = self.rt.FillRoundedRectangle(&shape, &self.shade);
+            self.rt.FillRoundedRectangle(&shape, &self.shade);
         }
         if rim > 0. {
             let inset = 0.5;
@@ -1296,8 +1342,7 @@ impl Painter {
             self.edge
                 .SetEndPoint(Vector2::new(r.left + w * 0.50, r.bottom));
             self.edge.SetOpacity(rim);
-            let _ = self
-                .rt
+            self.rt
                 .DrawRoundedRectangle(&rim_shape, &self.edge, 1., None);
         }
         self.sheen.SetOpacity(1.);
@@ -1308,15 +1353,23 @@ impl Painter {
         let key = spec.key();
         let entry = &self.glass[slot];
         if entry.bitmap.is_some() {
-            if entry.key == Some(key) { return true; }
+            if entry.key == Some(key) {
+                return true;
+            }
             // Glass is a small decorative patch, not the photo itself. During a
             // transform, reuse it for up to 40ms only for the same image/surface.
-            if zooming && entry.sampled_at.is_some_and(|at| at.elapsed() < Duration::from_millis(40)) {
+            if zooming
+                && entry
+                    .sampled_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(40))
+            {
                 if let Some(old) = entry.key {
                     let mut stable = key;
                     stable.scale = old.scale;
                     stable.pan = old.pan;
-                    if stable == old { return true; }
+                    if stable == old {
+                        return true;
+                    }
                 }
             }
         }
@@ -1345,15 +1398,14 @@ impl Painter {
             }
         }
         if !reused {
-            let bitmap = match self.rt.CreateBitmap(
-                size,
-                Some(patch.pixels.as_ptr().cast()),
-                pitch,
-                &props,
-            ) {
-                Ok(bitmap) => bitmap,
-                Err(_) => return false,
-            };
+            let bitmap =
+                match self
+                    .rt
+                    .CreateBitmap(size, Some(patch.pixels.as_ptr().cast()), pitch, &props)
+                {
+                    Ok(bitmap) => bitmap,
+                    Err(_) => return false,
+                };
             self.glass[slot].bitmap = Some(bitmap);
         }
         self.glass[slot].key = Some(key);
@@ -1392,7 +1444,12 @@ impl Painter {
             view: BackdropView {
                 origin: Point(
                     m.view_left,
-                    m.view_margin + if l.full { 0. } else { crate::caption::HEIGHT * dpi },
+                    m.view_margin
+                        + if l.full {
+                            0.
+                        } else {
+                            crate::caption::HEIGHT * dpi
+                        },
                 ),
                 viewport: m.view.viewport,
                 pan: m.view.pan,
@@ -1531,12 +1588,13 @@ impl Painter {
             if dark_surface { 0.28 } else { 0.044 },
             if dark_surface { 0.31 } else { 0.44 },
         );
-        let _ = self.rt.PopLayer();
+        self.rt.PopLayer();
         true
     }
     /// LIVE capsule: sampled local backdrop under a smoked lens tint, radial
     /// lens edge darkening, a soft fading top-left specular and the shared
     /// bottom shade/rim, with no hard arc strokes.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_live_glass(
         &mut self,
         m: &Model,
@@ -1579,23 +1637,19 @@ impl Painter {
             radiusY: radius,
         };
         // Lens thickness: clear through the center, easing dark toward the rim.
-        self.lens_dark.SetCenter(Vector2::new(
-            r.left + w * 0.44,
-            r.top + h * 0.36,
-        ));
+        self.lens_dark
+            .SetCenter(Vector2::new(r.left + w * 0.44, r.top + h * 0.36));
         self.lens_dark.SetRadiusX(w * 0.72);
         self.lens_dark.SetRadiusY(h * 1.08);
-        let _ = self.rt.FillRoundedRectangle(&shape, &self.lens_dark);
+        self.rt.FillRoundedRectangle(&shape, &self.lens_dark);
         // Small soft specular that fades out instead of a hard upper arc.
-        self.lens_spec.SetCenter(Vector2::new(
-            r.left + w * 0.30,
-            r.top + h * 0.22,
-        ));
+        self.lens_spec
+            .SetCenter(Vector2::new(r.left + w * 0.30, r.top + h * 0.22));
         self.lens_spec.SetRadiusX(w * 0.42);
         self.lens_spec.SetRadiusY(h * 1.05);
-        let _ = self.rt.FillRoundedRectangle(&shape, &self.lens_spec);
+        self.rt.FillRoundedRectangle(&shape, &self.lens_spec);
         self.glass_material(r, radius, 0., 0.30, 0.36);
-        let _ = self.rt.PopLayer();
+        self.rt.PopLayer();
         true
     }
     unsafe fn live_glyph(&self, m: &Model, x: f32, y: f32, c: u32, scale: f32) {
@@ -1612,7 +1666,7 @@ impl Painter {
         }
         if pose.open > 0.001 {
             self.brush.SetColor(&color_alpha(c, self.alpha));
-            let _ = self.rt.DrawEllipse(
+            self.rt.DrawEllipse(
                 &D2D1_ELLIPSE {
                     point: Vector2::new(x, y),
                     radiusX: ring_radius * scale,
@@ -1686,11 +1740,16 @@ impl Painter {
             let folder = l.folder();
             let hovered = m.hover() == Some(Action::OpenFolder);
             self.text_scaled_in(
-                &Action::OpenFolder.label(lang, false, false), folder.x, folder.y, folder.width,
-                folder.height, SMALL, if hovered { p.ink } else { p.accent },
-                m.dpi, m.press_scale(folder.action),
+                &Action::OpenFolder.label(lang, false, false),
+                folder.x,
+                folder.y,
+                folder.width,
+                folder.height,
+                SMALL,
+                if hovered { p.ink } else { p.accent },
+                m.dpi,
+                m.press_scale(folder.action),
             );
-
         }
     }
     unsafe fn controls(&mut self, m: &Model, l: Layout, p: &Palette) {
@@ -1718,26 +1777,48 @@ impl Painter {
             } else {
                 self.live_glyph(m, cx, b.y, fg, 1.25 * glyph_scale);
             }
-            self.text_in_alpha("LIVE", b.x + 11., b.y + 0.7, 54., b.height, VALUE, 0x000000, 0.38);
+            self.text_in_alpha(
+                "LIVE",
+                b.x + 11.,
+                b.y + 0.7,
+                54.,
+                b.height,
+                VALUE,
+                0x000000,
+                0.38,
+            );
             self.text_in("LIVE", b.x + 11., b.y, 54., b.height, VALUE, fg);
             if hover && m.tip.visible() {
                 let label = if active { LIVE_STOP } else { LIVE_PLAY };
-                self.tooltip(
-                    l,
-                    p,
-                    b.x,
-                    b.y + 32.,
-                    &format!("{}   L", label[m.lang]),
-                );
+                self.tooltip(l, p, b.x, b.y + 32., &format!("{}   L", label[m.lang]));
             }
         }
         if let Some(exit) = l.fullscreen_exit(m.mouse) {
             let hover = hovered == Some(Action::Full) && exit.contains(m.mouse);
-            self.draw_frosted(G_FULLSCREEN_EXIT, m, l, p, rect(exit.x, exit.y, exit.width, exit.height),
-                12., tint, tint_alpha, hover.then_some((p.hover, 0.30)));
-            self.icon_scaled(I_EXIT, exit.x, exit.y, if hover { p.accent } else { p.ink }, m.dpi, m.press_scale(Action::Full));
+            self.draw_frosted(
+                G_FULLSCREEN_EXIT,
+                m,
+                l,
+                p,
+                rect(exit.x, exit.y, exit.width, exit.height),
+                12.,
+                tint,
+                tint_alpha,
+                hover.then_some((p.hover, 0.30)),
+            );
+            self.icon_scaled(
+                I_EXIT,
+                exit.x,
+                exit.y,
+                if hover { p.accent } else { p.ink },
+                m.dpi,
+                m.press_scale(Action::Full),
+            );
         }
-        if let Some(edge) = l.edge(m.mouse).filter(|_| !m.photo.active || (m.edge_press.is_some() && !m.photo.moved)) {
+        if let Some(edge) = l
+            .edge(m.mouse)
+            .filter(|_| !m.photo.active || (m.edge_press.is_some() && !m.photo.moved))
+        {
             let hover = hovered == Some(edge.action) || m.edge_press == Some(edge.action);
             let slot = if edge.action == Action::Prev {
                 G_EDGE_LEFT
@@ -1761,14 +1842,7 @@ impl Painter {
             } else {
                 I_CHEVRON_RIGHT
             };
-            self.icon_scaled(
-                kind,
-                edge.x,
-                edge.y,
-                fg,
-                m.dpi,
-                m.press_scale(edge.action),
-            );
+            self.icon_scaled(kind, edge.x, edge.y, fg, m.dpi, m.press_scale(edge.action));
             if hover && m.tip.visible() {
                 self.tooltip(
                     l,
@@ -1779,7 +1853,9 @@ impl Painter {
                 );
             }
         }
-        if !bottom_visible { return; }
+        if !bottom_visible {
+            return;
+        }
         let tb = l.toolbar();
         let cx = tb.left + tb.width / 2.;
         let cy = tb.top + tb.height / 2.;
@@ -1801,10 +1877,13 @@ impl Painter {
             let a = b.action;
             let disabled = (!l.multiple && matches!(a, Action::Prev | Action::Next | Action::Film))
                 || (m.error
-                    && !matches!(a, Action::Open | Action::Prev | Action::Next | Action::Film | Action::More));
+                    && !matches!(
+                        a,
+                        Action::Open | Action::Prev | Action::Next | Action::Film | Action::More
+                    ));
             let hover = !disabled && hovered == Some(a) && b.contains(m.mouse);
-            let active = (a == Action::Film && m.film.is_open())
-                || (a == Action::Info && m.info.is_open());
+            let active =
+                (a == Action::Film && m.film.is_open()) || (a == Action::Info && m.info.is_open());
             if !disabled && active {
                 self.fill_alpha(
                     rect(b.x, b.y, b.width, b.height),
@@ -1812,13 +1891,7 @@ impl Painter {
                     p.accent,
                     if hover { 0.18 } else { 0.12 },
                 );
-                self.stroke_alpha(
-                    rect(b.x, b.y, b.width, b.height),
-                    10.,
-                    p.accent,
-                    0.35,
-                    1.,
-                );
+                self.stroke_alpha(rect(b.x, b.y, b.width, b.height), 10., p.accent, 0.35, 1.);
             } else if !disabled && hover {
                 self.fill_alpha(rect(b.x, b.y, b.width, b.height), 10., p.hover, 0.55);
             }
@@ -1849,19 +1922,18 @@ impl Painter {
                 );
             } else if a == Action::More {
                 for dx in [-6., 0., 6.] {
-                    self.fill_alpha(rect(b.x + dx * scale, b.y, 3.2 * scale, 3.2 * scale), 2., fg, 1.);
+                    self.fill_alpha(
+                        rect(b.x + dx * scale, b.y, 3.2 * scale, 3.2 * scale),
+                        2.,
+                        fg,
+                        1.,
+                    );
                 }
             } else if let Some(kind) = action_icon(a, l.full, dark) {
                 self.icon_scaled(kind, b.x, b.y, fg, m.dpi, scale);
             }
             if hover && m.tip.visible() {
-                self.tooltip(
-                    l,
-                    p,
-                    b.x,
-                    b.y - 40.,
-                    &a.label(m.lang, l.full, dark),
-                );
+                self.tooltip(l, p, b.x, b.y - 40., &a.label(m.lang, l.full, dark));
             }
         }
     }
@@ -1923,23 +1995,20 @@ impl Painter {
         };
         self.shadow_edge.SetStartPoint(Vector2::new(cx, top));
         self.shadow_edge.SetEndPoint(Vector2::new(cx, top - blur));
-        let _ = self
-            .rt
+        self.rt
             .FillRectangle(&area(left, top - blur, right, top), &self.shadow_edge);
         self.shadow_edge.SetStartPoint(Vector2::new(cx, bottom));
-        self.shadow_edge.SetEndPoint(Vector2::new(cx, bottom + blur));
-        let _ = self
-            .rt
+        self.shadow_edge
+            .SetEndPoint(Vector2::new(cx, bottom + blur));
+        self.rt
             .FillRectangle(&area(left, bottom, right, bottom + blur), &self.shadow_edge);
         self.shadow_edge.SetStartPoint(Vector2::new(left, cy));
         self.shadow_edge.SetEndPoint(Vector2::new(left - blur, cy));
-        let _ = self
-            .rt
+        self.rt
             .FillRectangle(&area(left - blur, top, left, bottom), &self.shadow_edge);
         self.shadow_edge.SetStartPoint(Vector2::new(right, cy));
         self.shadow_edge.SetEndPoint(Vector2::new(right + blur, cy));
-        let _ = self
-            .rt
+        self.rt
             .FillRectangle(&area(right, top, right + blur, bottom), &self.shadow_edge);
         self.shadow_corner.SetRadiusX(blur);
         self.shadow_corner.SetRadiusY(blur);
@@ -1951,7 +2020,7 @@ impl Painter {
         ] {
             self.shadow_corner
                 .SetCenter(Vector2::new(corner_x, corner_y));
-            let _ = self.rt.FillRectangle(
+            self.rt.FillRectangle(
                 &area(
                     corner_left,
                     corner_top,
@@ -2041,14 +2110,15 @@ impl Painter {
         }
         let l = m.layout();
         let pal = palette(m.theme);
-        let view_top = if l.full { 0. } else { crate::caption::HEIGHT * m.dpi };
+        let view_top = if l.full {
+            0.
+        } else {
+            crate::caption::HEIGHT * m.dpi
+        };
         self.rt.BeginDraw();
         self.rt.SetTransform(&Matrix3x2::identity());
-        self.rt.Clear(Some(&color(if l.full {
-            pal.backdrop
-        } else {
-            pal.canvas
-        })));
+        self.rt
+            .Clear(Some(&color(if l.full { pal.backdrop } else { pal.canvas })));
         let clip_left = m.content_left;
         let bottom = m.photo_bottom();
         let clipped = view_top > 0. || clip_left > 0. || bottom < m.window.1;
@@ -2103,7 +2173,7 @@ impl Painter {
         }
         if clipped {
             self.rt.SetTransform(&Matrix3x2::identity());
-            let _ = self.rt.PopAxisAlignedClip();
+            self.rt.PopAxisAlignedClip();
         }
         self.rt.SetTransform(&Matrix3x2::scale(m.dpi, m.dpi));
         self.alpha = 1.;
@@ -2138,6 +2208,6 @@ mod tests {
 
     #[test]
     fn windowed_margin_leaves_room_for_the_full_shadow() {
-        assert!(crate::view::IMAGE_MARGIN > IMAGE_SHADOW_BLUR_LOGICAL);
+        const _: () = assert!(crate::view::IMAGE_MARGIN > IMAGE_SHADOW_BLUR_LOGICAL);
     }
 }

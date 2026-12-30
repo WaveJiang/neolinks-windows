@@ -73,9 +73,7 @@ pub fn spring_envelope(from: f32, elapsed_secs: f32) -> f32 {
     let z = PRESS_SPRING_DAMPING;
     let w0 = PRESS_SPRING_STIFFNESS.sqrt();
     let t = elapsed_secs.max(0.);
-    (from - 1.).abs()
-        * (-z * w0 * t).exp()
-        * (1. + z / (1. - z * z).sqrt())
+    (from - 1.).abs() * (-z * w0 * t).exp() * (1. + z / (1. - z * z).sqrt())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -225,7 +223,10 @@ mod tests {
                 assert!(ms < 500);
             }
         }
-        assert!(peak > 1.015 && peak < 1.08, "expected damped 2-5% overshoot, got {peak}");
+        assert!(
+            peak > 1.015 && peak < 1.08,
+            "expected damped 2-5% overshoot, got {peak}"
+        );
         assert_eq!(press.value(), 1.);
         assert!(!press.active());
         assert!(!press.step(release_at + Duration::from_millis(900)));
@@ -264,5 +265,4 @@ mod tests {
         let e = fast_out_slow_in(now.duration_since(start).as_secs_f32() * 1000. / PRESS_TWEEN_MS);
         from + (PRESS_TARGET_SCALE - from) * e
     }
-
 }

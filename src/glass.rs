@@ -113,7 +113,10 @@ impl GlassSpec<'_> {
             base: (base.0.to_bits(), base.1.to_bits()),
             turns,
             origin: (self.view.origin.0.to_bits(), self.view.origin.1.to_bits()),
-            viewport: (self.view.viewport.0.to_bits(), self.view.viewport.1.to_bits()),
+            viewport: (
+                self.view.viewport.0.to_bits(),
+                self.view.viewport.1.to_bits(),
+            ),
             pan: (self.view.pan.0.to_bits(), self.view.pan.1.to_bits()),
             scale: self.view.scale.to_bits(),
             dpi: self.dpi.to_bits(),
@@ -199,11 +202,7 @@ impl<'a> Placement<'a> {
         let b = px[0] as f32 / 255.;
         let g = px[1] as f32 / 255.;
         let r = px[2] as f32 / 255.;
-        let a = if self.alpha {
-            px[3] as f32 / 255.
-        } else {
-            1.
-        };
+        let a = if self.alpha { px[3] as f32 / 255. } else { 1. };
         [r, g, b, a]
     }
 
@@ -273,13 +272,7 @@ fn rounded_rect_sdf(x: f32, y: f32, rect: GlassRect, radius: f32) -> f32 {
 /// Outward rim refraction offset for a sample inside (or at) the rounded
 /// rectangle. The band weight is 1 on the boundary, eases to 0 at `warp`
 /// pixels inside, and stays zero through the center so content does not swim.
-fn rim_refraction_offset(
-    x: f32,
-    y: f32,
-    rect: GlassRect,
-    radius: f32,
-    warp: f32,
-) -> (f32, f32) {
+fn rim_refraction_offset(x: f32, y: f32, rect: GlassRect, radius: f32, warp: f32) -> (f32, f32) {
     if warp <= 0. || rect.width <= 0. || rect.height <= 0. {
         return (0., 0.);
     }
@@ -342,12 +335,7 @@ pub fn sample_patch(spec: &GlassSpec<'_>) -> GlassPatch {
     } else {
         (1, 1)
     };
-    let canvas_bytes = [
-        spec.canvas[2],
-        spec.canvas[1],
-        spec.canvas[0],
-        255,
-    ];
+    let canvas_bytes = [spec.canvas[2], spec.canvas[1], spec.canvas[0], 255];
     if !valid_rect {
         return GlassPatch {
             width: 1,
@@ -386,8 +374,7 @@ pub fn sample_patch(spec: &GlassSpec<'_>) -> GlassPatch {
                         let mut sx = x0 + ox * texel_w;
                         let mut sy = y0 + oy * texel_h;
                         if warp > 0. {
-                            let (bx, by) =
-                                rim_refraction_offset(sx, sy, r, radius, warp);
+                            let (bx, by) = rim_refraction_offset(sx, sy, r, radius, warp);
                             sx += bx;
                             sy += by;
                         }
@@ -404,7 +391,7 @@ pub fn sample_patch(spec: &GlassSpec<'_>) -> GlassPatch {
     } else {
         rgb.fill(canvas);
     }
-    if spec.blur_logical > 0.  {
+    if spec.blur_logical > 0. {
         let texel_w_logical = r.width / (pw as f32 * dpi);
         let texel_h_logical = r.height / (ph as f32 * dpi);
         let texel_logical = ((texel_w_logical + texel_h_logical) * 0.5).max(0.05);
@@ -545,7 +532,12 @@ mod tests {
         let outside = sample_patch(&spec(
             Some(d),
             SourceId::Image(1),
-            GlassRect { left: 0., top: 0., width: 10., height: 10. },
+            GlassRect {
+                left: 0.,
+                top: 0.,
+                width: 10.,
+                height: 10.,
+            },
             1.,
             view,
         ));
@@ -554,7 +546,12 @@ mod tests {
         let inside = sample_patch(&spec(
             Some(d),
             SourceId::Image(1),
-            GlassRect { left: 48., top: 48., width: 4., height: 4. },
+            GlassRect {
+                left: 48.,
+                top: 48.,
+                width: 4.,
+                height: 4.,
+            },
             1.,
             view,
         ));
@@ -572,7 +569,12 @@ mod tests {
         let composited = sample_patch(&spec(
             Some(dh),
             SourceId::Image(2),
-            GlassRect { left: 48., top: 48., width: 4., height: 4. },
+            GlassRect {
+                left: 48.,
+                top: 48.,
+                width: 4.,
+                height: 4.,
+            },
             1.,
             view,
         ));
@@ -593,7 +595,12 @@ mod tests {
         let v = sample_patch(&spec(
             Some(dv),
             SourceId::Video(1, 1),
-            GlassRect { left: 48., top: 48., width: 4., height: 4. },
+            GlassRect {
+                left: 48.,
+                top: 48.,
+                width: 4.,
+                height: 4.,
+            },
             1.,
             view,
         ));
@@ -642,7 +649,10 @@ mod tests {
         assert_eq!(rgb_at(&quarter, 1, 1), [0, 0, 255]);
         // Same logical rect at 2x DPI produces the same small patch and colors.
         let hidpi = make(0, 1., Point(0., 0.), 2.);
-        assert_eq!((hidpi.width, hidpi.height), (unrotated.width, unrotated.height));
+        assert_eq!(
+            (hidpi.width, hidpi.height),
+            (unrotated.width, unrotated.height)
+        );
         assert_eq!(rgb_at(&hidpi, 0, 0), [255, 0, 0]);
         assert_eq!(rgb_at(&hidpi, 1, 1), [0, 0, 255]);
         // Panning moves the visible content under the fixed control.
@@ -766,7 +776,12 @@ mod tests {
             pan: Point(0., 0.),
             scale: 1.,
         };
-        let rect = GlassRect { left: 10., top: 10., width: 20., height: 10. };
+        let rect = GlassRect {
+            left: 10.,
+            top: 10.,
+            width: 20.,
+            height: 10.,
+        };
         let base_spec = spec(Some(d), SourceId::Image(7), rect, 1., view);
         let base = base_spec.key();
         let mut changed = spec(Some(d), SourceId::Image(8), rect, 1., view);
@@ -800,10 +815,16 @@ mod tests {
         changed.radius_logical = 8.;
         assert_ne!(base, changed.key());
         let rotated = Drawable { turns: 1, ..d };
-        assert_ne!(base, spec(Some(rotated), SourceId::Image(7), rect, 1., view).key());
+        assert_ne!(
+            base,
+            spec(Some(rotated), SourceId::Image(7), rect, 1., view).key()
+        );
         let mut shifted = view;
         shifted.origin = Point(0., 36.);
-        assert_ne!(base, spec(Some(d), SourceId::Image(7), rect, 1., shifted).key());
+        assert_ne!(
+            base,
+            spec(Some(d), SourceId::Image(7), rect, 1., shifted).key()
+        );
         assert_eq!(base, base_spec.key());
     }
 
@@ -831,13 +852,7 @@ mod tests {
             width: 4.,
             height: 4.,
         };
-        let patch = sample_patch(&spec(
-            Some(d),
-            SourceId::Image(9),
-            rect,
-            1.,
-            view,
-        ));
+        let patch = sample_patch(&spec(Some(d), SourceId::Image(9), rect, 1., view));
         assert_eq!((patch.width, patch.height), (2, 2));
         assert_eq!(rgb_at(&patch, 0, 0), [255, 0, 0]);
         assert_eq!(rgb_at(&patch, 1, 1), [0, 0, 255]);
@@ -866,10 +881,7 @@ mod tests {
         let cx = rect.left + rect.width * 0.5;
         let cy = rect.top + rect.height * 0.5;
         // Center is deeper than the rim band and never moves.
-        assert_eq!(
-            rim_refraction_offset(cx, cy, rect, radius, warp),
-            (0., 0.)
-        );
+        assert_eq!(rim_refraction_offset(cx, cy, rect, radius, warp), (0., 0.));
         assert!((rounded_rect_sdf(cx, cy, rect, radius) + 12.).abs() < 1e-4);
         // Rounded corners follow the arc: the box corner is outside the shape,
         // and a diagonal inward sample bends along both axes.
@@ -900,12 +912,7 @@ mod tests {
         let mut pixels = Vec::with_capacity(64 * 32 * 4);
         for y in 0..32u32 {
             for x in 0..64u32 {
-                pixels.extend_from_slice(&[
-                    (x * 3) as u8,
-                    (y * 6) as u8,
-                    ((x + y) * 2) as u8,
-                    255,
-                ]);
+                pixels.extend_from_slice(&[(x * 3) as u8, (y * 6) as u8, ((x + y) * 2) as u8, 255]);
             }
         }
         let drawable = Drawable {
@@ -958,13 +965,7 @@ mod tests {
             width: 96.,
             height: 48.,
         };
-        let at_2x = rim_refraction_offset(
-            164.,
-            200.,
-            rect_2x,
-            20.,
-            FROSTED_WARP_LOGICAL * 2.,
-        );
+        let at_2x = rim_refraction_offset(164., 200., rect_2x, 20., FROSTED_WARP_LOGICAL * 2.);
         assert!((at_1x.0 * 2. - at_2x.0).abs() < 1e-3);
         assert!((at_1x.1 * 2. - at_2x.1).abs() < 1e-3);
     }

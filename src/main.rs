@@ -8,13 +8,13 @@ mod file_actions;
 mod filmstrip;
 mod gif;
 mod glass;
+mod hover_tip;
+mod info;
 mod motion;
 mod paint;
 mod photos;
 mod playback;
 mod settings;
-mod hover_tip;
-mod info;
 mod update;
 mod view;
 mod viewer_menu;
@@ -23,8 +23,8 @@ mod strings {
 }
 
 use anim::PressFeedback;
-use hover_tip::{HoverTip, TIP_DELAY_MS};
 use caption::CaptionAction;
+use hover_tip::{HoverTip, TIP_DELAY_MS};
 use paint::Painter;
 use photos::{Photos, Reply, Request};
 use std::{cell::RefCell, ffi::c_void, path::PathBuf, sync::Arc, time::Instant};
@@ -97,7 +97,9 @@ impl Default for FadeAlpha {
 
 impl FadeAlpha {
     fn animate_to(&mut self, target: f32, now: Instant) {
-        if (self.to - target).abs() < 0.0001 && (self.started.is_some() || (self.value - target).abs() < 0.0001) {
+        if (self.to - target).abs() < 0.0001
+            && (self.started.is_some() || (self.value - target).abs() < 0.0001)
+        {
             return;
         }
         if (self.value - target).abs() < 0.0001 {
@@ -183,8 +185,12 @@ impl Model {
         }
     }
     fn reorder(&mut self, files: Vec<PathBuf>, order: collection::Order) -> bool {
-        let Some(active) = self.files.get(self.index) else { return false };
-        let Some(index) = files.iter().position(|path| path == active) else { return false };
+        let Some(active) = self.files.get(self.index) else {
+            return false;
+        };
+        let Some(index) = files.iter().position(|path| path == active) else {
+            return false;
+        };
         self.files = files;
         self.index = index;
         self.order = Some(order);
@@ -196,7 +202,9 @@ impl Model {
         true
     }
     fn remember_caption(&mut self) {
-        self.displayed_caption = self.files.get(self.index)
+        self.displayed_caption = self
+            .files
+            .get(self.index)
             .map(|path| (path.clone(), self.index, self.files.len()));
     }
     fn caption_file(&self) -> (Option<&PathBuf>, usize, usize) {
@@ -244,7 +252,17 @@ impl Model {
     }
     unsafe fn sync_anim_timer(&self, hwnd: HWND) {
         if self.animations_active() {
-            SetTimer(Some(hwnd), ANIM, if self.zoom_motion.active() || self.info.is_animating() || self.film.is_animating() { 10 } else { 16 }, None);
+            SetTimer(
+                Some(hwnd),
+                ANIM,
+                if self.zoom_motion.active() || self.info.is_animating() || self.film.is_animating()
+                {
+                    10
+                } else {
+                    16
+                },
+                None,
+            );
         } else {
             let _ = KillTimer(Some(hwnd), ANIM);
         }
@@ -397,7 +415,10 @@ impl Model {
             return None;
         }
         if interactive {
-            if !self.film.is_open() || !self.chrome_interactive() || !self.bottom_chrome_near(self.mouse) {
+            if !self.film.is_open()
+                || !self.chrome_interactive()
+                || !self.bottom_chrome_near(self.mouse)
+            {
                 return None;
             }
         } else if !self.film.is_visual() {
@@ -435,7 +456,8 @@ impl Model {
         Some(self.info.panel_rect(self.layout()))
     }
     fn info_contains(&self, pointer: Point) -> bool {
-        self.info_panel().is_some_and(|panel| panel.contains(pointer))
+        self.info_panel()
+            .is_some_and(|panel| panel.contains(pointer))
     }
     fn info_close_at(&self, pointer: Point) -> bool {
         self.info_panel()
@@ -450,9 +472,12 @@ impl Model {
     }
     fn reveals_chrome(&self, pointer: Point) -> bool {
         let l = self.layout();
-        !self.photo.active && !self.info.is_resizing()
-            && pointer.0 >= 0. && pointer.0 <= l.w
-            && pointer.1 >= l.caption_height() && pointer.1 <= l.h
+        !self.photo.active
+            && !self.info.is_resizing()
+            && pointer.0 >= 0.
+            && pointer.0 <= l.w
+            && pointer.1 >= l.caption_height()
+            && pointer.1 <= l.h
     }
     /// Interactive chrome surface (not only its buttons) must swallow clicks
     /// now that the photo also extends underneath the floating toolbar.
@@ -464,7 +489,11 @@ impl Model {
             return false;
         }
         let l = self.layout();
-        if l.fullscreen_exit(pointer).is_some_and(|b| b.contains(pointer)) { return true; }
+        if l.fullscreen_exit(pointer)
+            .is_some_and(|b| b.contains(pointer))
+        {
+            return true;
+        }
         if self.bottom_chrome_near(pointer) && l.toolbar().contains(pointer) {
             return true;
         }
@@ -480,7 +509,9 @@ impl Model {
             return None;
         }
         if self.files.is_empty() {
-            if self.loading { return None; }
+            if self.loading {
+                return None;
+            }
             return l.hit(self.mouse);
         }
         if self.photo.active || self.info.is_resizing() {
@@ -496,8 +527,14 @@ impl Model {
         if !self.chrome_interactive() {
             return l.edge_hit(self.mouse);
         }
-        if let Some(strip) = self.film_layout(true).filter(|s| s.strip.contains(self.mouse)) {
-            return strip.sort_button().contains(self.mouse).then_some(Action::Sort);
+        if let Some(strip) = self
+            .film_layout(true)
+            .filter(|s| s.strip.contains(self.mouse))
+        {
+            return strip
+                .sort_button()
+                .contains(self.mouse)
+                .then_some(Action::Sort);
         }
         if self.error && l.start().contains(self.mouse) {
             return Some(Action::Open);
@@ -505,13 +542,15 @@ impl Model {
         if self.live.clip.is_some() && l.live().contains(self.mouse) {
             return Some(Action::Live);
         }
-        let base = Layout {
-            empty: false,
-            ..l
-        };
+        let base = Layout { empty: false, ..l };
         let hit = base.hit(self.mouse);
         if self.error {
-            hit.filter(|a| matches!(a, Action::Open | Action::Prev | Action::Next | Action::Film | Action::More))
+            hit.filter(|a| {
+                matches!(
+                    a,
+                    Action::Open | Action::Prev | Action::Next | Action::Film | Action::More
+                )
+            })
         } else {
             hit
         }
@@ -538,8 +577,7 @@ impl Model {
             return;
         }
         self.chrome_mode = mode;
-        self.chrome_fade
-            .animate_to(mode.target(), Instant::now());
+        self.chrome_fade.animate_to(mode.target(), Instant::now());
         if self.chrome_fade.started.is_some() {
             SetTimer(Some(hwnd), FADE, 16, None);
         }
@@ -561,7 +599,9 @@ impl Model {
         let visible = self.tip.visible();
         self.tip.suppress(self.hover(), self.mouse);
         let _ = KillTimer(Some(hwnd), TIP);
-        if visible { redraw(hwnd); }
+        if visible {
+            redraw(hwnd);
+        }
     }
     unsafe fn apply_theme(&mut self, hwnd: HWND, theme: Theme) {
         if self.theme != theme {
@@ -622,7 +662,8 @@ unsafe fn redraw(hwnd: HWND) {
 
 unsafe fn mouse_button_down() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
-        .into_iter().any(|button| GetKeyState(button.0 as i32) < 0)
+        .into_iter()
+        .any(|button| GetKeyState(button.0 as i32) < 0)
 }
 
 /// Logical non-client hit test for a restored window. Caption buttons win
@@ -684,11 +725,17 @@ fn hit_test_logical(
 
 /// Any genuine pointer movement in the canvas reveals controls and rearms the idle timer.
 /// Clicks never toggle visibility; an idle timeout or leaving the viewer hides them.
-fn chrome_after_pointer(mode: ChromeMode, moved_inside: bool, interacting: bool) -> (ChromeMode, Option<u32>) {
+fn chrome_after_pointer(
+    mode: ChromeMode,
+    moved_inside: bool,
+    interacting: bool,
+) -> (ChromeMode, Option<u32>) {
     let next = chrome_after_move(mode, moved_inside);
     if moved_inside || (interacting && next == ChromeMode::Visible) {
         (next, Some(HIDE_DELAY))
-    } else { (next, None) }
+    } else {
+        (next, None)
+    }
 }
 
 /// Remember the restored bounds and maximized state. While fullscreen the
@@ -713,8 +760,8 @@ unsafe fn save_window_memory(hwnd: HWND, fullscreen_saved: Option<&WINDOWPLACEME
     if width <= 0 || height <= 0 {
         return;
     }
-    let minimized = show_cmd == SW_SHOWMINIMIZED.0 as u32
-        || show_cmd == SW_SHOWMINNOACTIVE.0 as u32;
+    let minimized =
+        show_cmd == SW_SHOWMINIMIZED.0 as u32 || show_cmd == SW_SHOWMINNOACTIVE.0 as u32;
     let maximized = show_cmd == SW_SHOWMAXIMIZED.0 as u32
         || (minimized && flags.contains(WPF_RESTORETOMAXIMIZED));
     settings::save_window(settings::WindowMemory {
@@ -891,7 +938,9 @@ impl App {
             }
             collection::Change::Reorder(files, order) => {
                 if self.m.reorder(files, order) {
-                    if !self.m.loading { self.m.update_title(self.hwnd); }
+                    if !self.m.loading {
+                        self.m.update_title(self.hwnd);
+                    }
                     self.prefetch_neighbors();
                 }
             }
@@ -923,7 +972,9 @@ impl App {
         m.recompute_viewport();
         m.slow = false;
         m.photo = PhotoGesture::default();
-        if let Some(edge) = m.edge_press.take() { m.press_up(edge, Instant::now()); }
+        if let Some(edge) = m.edge_press.take() {
+            m.press_up(edge, Instant::now());
+        }
         m.last_clean_photo_click = false;
         m.sync_anim_timer(self.hwnd);
         if m.chrome_mode == ChromeMode::Visible && !m.error {
@@ -1085,7 +1136,9 @@ impl App {
         }
         // Paging and toggling the info sidebar should not pop hidden controls
         // into view; keep visible chrome alive quietly.
-        if self.m.chrome_mode == ChromeMode::Visible || !matches!(action, Prev | Next | Info | Gif | Mute) {
+        if self.m.chrome_mode == ChromeMode::Visible
+            || !matches!(action, Prev | Next | Info | Gif | Mute)
+        {
             self.m.show_chrome(self.hwnd);
         }
         if action == Theme {
@@ -1114,13 +1167,19 @@ impl App {
             return;
         }
         let m = &mut self.m;
-        if matches!(action, Rotate | Actual | Fit | In | Out) { m.zoom_motion.cancel(); }
+        if matches!(action, Rotate | Actual | Fit | In | Out) {
+            m.zoom_motion.cancel();
+        }
         let v = &mut m.view;
         match action {
             Mute if m.live.clip.is_some() => {
                 m.live.toggle_mute();
                 settings::save_live_muted(m.live.muted);
-                let notice = if m.live.muted { strings::LIVE_MUTED } else { strings::LIVE_UNMUTED };
+                let notice = if m.live.muted {
+                    strings::LIVE_MUTED
+                } else {
+                    strings::LIVE_UNMUTED
+                };
                 m.file_notice = Some(notice[m.lang]);
                 SetTimer(Some(self.hwnd), FILE_NOTICE, 1400, None);
             }
@@ -1143,7 +1202,12 @@ impl App {
             }
             Open | OpenFolder => {
                 m.live.stop();
-                let _ = PostMessageW(Some(self.hwnd), PICK, WPARAM((action == OpenFolder) as usize), LPARAM(0));
+                let _ = PostMessageW(
+                    Some(self.hwnd),
+                    PICK,
+                    WPARAM((action == OpenFolder) as usize),
+                    LPARAM(0),
+                );
             }
             Sort if m.files.len() > 1 => {
                 let _ = PostMessageW(Some(self.hwnd), SORT_MENU, WPARAM(0), LPARAM(0));
@@ -1177,7 +1241,9 @@ impl App {
                 _ => None,
             };
             if let Some(action) = command {
-                if !repeat { self.act(action); }
+                if !repeat {
+                    self.act(action);
+                }
                 return true;
             }
         }
@@ -1243,7 +1309,9 @@ impl App {
                 redraw(self.hwnd);
             }
         }
-        let caption_hover = m.caption_button(m.mouse).filter(|action| m.caption.pressed.is_some() || *action == CaptionAction::Fullscreen);
+        let caption_hover = m
+            .caption_button(m.mouse)
+            .filter(|action| m.caption.pressed.is_some() || *action == CaptionAction::Fullscreen);
         if m.caption.hover != caption_hover {
             m.caption.hover = caption_hover;
             redraw(self.hwnd);
@@ -1260,8 +1328,7 @@ impl App {
         }
         let reveal = m.mouse != prev && m.reveals_chrome(m.mouse);
         let interacting = m.photo.active || m.pressed.is_some() || m.film.is_capturing();
-        let (next_mode, timer) =
-            chrome_after_pointer(m.chrome_mode, reveal, interacting);
+        let (next_mode, timer) = chrome_after_pointer(m.chrome_mode, reveal, interacting);
         if next_mode != m.chrome_mode {
             m.show_chrome(self.hwnd);
         } else if let Some(delay) = timer {
@@ -1270,11 +1337,9 @@ impl App {
             }
         }
         let delta = m.photo.move_to(local);
-        if m.photo.moved {
-            if m.hold_armed {
-                m.hold_armed = false;
-                let _ = KillTimer(Some(self.hwnd), HOLD);
-            }
+        if m.photo.moved && m.hold_armed {
+            m.hold_armed = false;
+            let _ = KillTimer(Some(self.hwnd), HOLD);
         }
         if delta.0 != 0. || delta.1 != 0. {
             m.view.pan.0 += delta.0;
@@ -1291,8 +1356,11 @@ impl App {
             || before_interactive != m.chrome_interactive()
             || before_info_close != after_info_close;
         let target = after.filter(|_| !m.files.is_empty());
-        let changed = if m.pressed.is_some() || m.photo.active || m.film.is_capturing()
-            || mouse_button_down() {
+        let changed = if m.pressed.is_some()
+            || m.photo.active
+            || m.film.is_capturing()
+            || mouse_button_down()
+        {
             m.suppress_tip(self.hwnd);
             false
         } else {
@@ -1348,23 +1416,21 @@ impl App {
                     self.apply_collection(change);
                 }
             }
-            photos::READY => {
-                match self.photos.replies.try_recv() {
-                    Ok(Reply::Live(id, clip, video)) if id == m.generation && m.image_ready() => {
-                        m.live.clip = Some(clip);
-                        m.info.set_live(id, video);
-                        if m.info.is_open() {
-                            m.info.sync_layout(m.layout(), m.lang);
-                        }
-                        m.live_badge_elapsed = 0.;
-                        m.live_badge_start = Some(Instant::now());
-                        SetTimer(Some(hwnd), LIVE_BADGE, 16, None);
-                        redraw(hwnd);
+            photos::READY => match self.photos.replies.try_recv() {
+                Ok(Reply::Live(id, clip, video)) if id == m.generation && m.image_ready() => {
+                    m.live.clip = Some(clip);
+                    m.info.set_live(id, video);
+                    if m.info.is_open() {
+                        m.info.sync_layout(m.layout(), m.lang);
                     }
-                    Ok(Reply::Image(id, pixels)) if id == m.generation => self.display(pixels),
-                    _ => {}
+                    m.live_badge_elapsed = 0.;
+                    m.live_badge_start = Some(Instant::now());
+                    SetTimer(Some(hwnd), LIVE_BADGE, 16, None);
+                    redraw(hwnd);
                 }
-            }
+                Ok(Reply::Image(id, pixels)) if id == m.generation => self.display(pixels),
+                _ => {}
+            },
             photos::thumbnails::READY => {
                 let replies = m.film.drain_replies();
                 let mut changed = false;
@@ -1403,7 +1469,9 @@ impl App {
                 let _ = KillTimer(Some(hwnd), wp.0);
                 if wp.0 == TIP {
                     let target = m.hover();
-                    let can_show = m.pressed.is_none() && !m.photo.active && !m.film.is_capturing()
+                    let can_show = m.pressed.is_none()
+                        && !m.photo.active
+                        && !m.film.is_capturing()
                         && !mouse_button_down();
                     if let Some(delay) = m.tip.timer(target, can_show, Instant::now()) {
                         SetTimer(Some(hwnd), TIP, delay, None);
@@ -1427,16 +1495,14 @@ impl App {
                 } else if wp.0 == SORT_SLOW {
                     m.sort_slow = m.requested_order.is_some();
                 } else if wp.0 == CHROME {
-                    if m.chrome_mode == ChromeMode::Visible
-                        && !m.files.is_empty()
-                        && !m.error
-                    {
+                    if m.chrome_mode == ChromeMode::Visible && !m.files.is_empty() && !m.error {
                         // Idle hides even when the pointer rests over the
                         // toolbar or filmstrip; only active interaction keeps
                         // the controls up.
                         let keep = m.photo.active
                             || m.pressed.is_some()
-                            || m.film.is_capturing() || m.info.is_resizing();
+                            || m.film.is_capturing()
+                            || m.info.is_resizing();
                         if keep {
                             SetTimer(Some(hwnd), CHROME, 900, None);
                         } else {
@@ -1461,14 +1527,24 @@ impl App {
                 } else if wp.0 == ANIM {
                     let now = Instant::now();
                     if m.step_animations(now) {
-                        SetTimer(Some(hwnd), ANIM, if m.zoom_motion.active() || m.info.is_animating() || m.film.is_animating() { 10 } else { 16 }, None);
+                        SetTimer(
+                            Some(hwnd),
+                            ANIM,
+                            if m.zoom_motion.active()
+                                || m.info.is_animating()
+                                || m.film.is_animating()
+                            {
+                                10
+                            } else {
+                                16
+                            },
+                            None,
+                        );
                     }
-                } else if wp.0 == INFO_SLOW {
-                    if m.info.promote_pending() {
-                        let l = m.layout();
-                        m.info.sync_layout(l, m.lang);
-                        m.sync_anim_timer(hwnd);
-                    }
+                } else if wp.0 == INFO_SLOW && m.info.promote_pending() {
+                    let l = m.layout();
+                    m.info.sync_layout(l, m.lang);
+                    m.sync_anim_timer(hwnd);
                 }
                 redraw(hwnd);
             }
@@ -1528,11 +1604,18 @@ impl App {
                 }
                 m.suppress_tip(hwnd);
                 m.last_clean_photo_click = false;
-                if !m.error && !m.files.is_empty() { m.show_chrome(hwnd); }
+                if !m.error && !m.files.is_empty() {
+                    m.show_chrome(hwnd);
+                }
                 let anchor = m.view_point(Point(anchor.x as f32, anchor.y as f32));
-                if m.image_ready() && anchor.0 >= 0. && anchor.0 < m.view.viewport.0
-                    && anchor.1 >= 0. && anchor.1 < m.view.viewport.1 {
-                    m.zoom_motion.wheel(&mut m.view, steps, anchor, Instant::now());
+                if m.image_ready()
+                    && anchor.0 >= 0.
+                    && anchor.0 < m.view.viewport.0
+                    && anchor.1 >= 0.
+                    && anchor.1 < m.view.viewport.1
+                {
+                    m.zoom_motion
+                        .wheel(&mut m.view, steps, anchor, Instant::now());
                     m.sync_anim_timer(hwnd);
                 }
                 redraw(hwnd);
@@ -1557,7 +1640,8 @@ impl App {
                     m.suppress_tip(hwnd);
                     let local = m.view_point(p);
                     if m.image_ready() && m.view.on_image(local) {
-                        m.zoom_motion.double_click(&mut m.view, local, Instant::now());
+                        m.zoom_motion
+                            .double_click(&mut m.view, local, Instant::now());
                         m.sync_anim_timer(hwnd);
                     }
                     redraw(hwnd);
@@ -1611,7 +1695,10 @@ impl App {
                     }
                 }
                 // Broad side hit zones distinguish a clean page click from a real pan.
-                let edge = hit.filter(|a| matches!(a, Action::Prev | Action::Next) && m.layout().edge_hit(logical) == Some(*a));
+                let edge = hit.filter(|a| {
+                    matches!(a, Action::Prev | Action::Next)
+                        && m.layout().edge_hit(logical) == Some(*a)
+                });
                 if let Some(action) = edge.filter(|_| m.image_ready()) {
                     m.zoom_motion.cancel();
                     m.edge_press = Some(action);
@@ -1626,10 +1713,7 @@ impl App {
                 if let Some(a) = hit {
                     m.press_down(a, Instant::now());
                     m.sync_anim_timer(hwnd);
-                    if !m.files.is_empty()
-                        && m.chrome_mode == ChromeMode::Visible
-                        && !m.error
-                    {
+                    if !m.files.is_empty() && m.chrome_mode == ChromeMode::Visible && !m.error {
                         SetTimer(Some(hwnd), CHROME, HIDE_DELAY, None);
                     }
                 } else if m.pixels.is_some()
@@ -1642,9 +1726,8 @@ impl App {
                     m.zoom_motion.cancel();
                     m.sync_anim_timer(hwnd);
                     m.photo = PhotoGesture::begin(local, DRAG_SLOP * m.dpi);
-                    m.hold_armed = !m.live.active()
-                        && m.live.clip.is_some()
-                        && m.view.on_image(local);
+                    m.hold_armed =
+                        !m.live.active() && m.live.clip.is_some() && m.view.on_image(local);
                     if m.hold_armed {
                         SetTimer(Some(hwnd), HOLD, 320, None);
                     }
@@ -1708,12 +1791,15 @@ impl App {
                     m.sync_anim_timer(hwnd);
                 }
                 let action = raw_pressed.filter(|&a| is_up && Some(a) == m.hover());
-                let gesture = std::mem::replace(&mut m.photo, PhotoGesture::default());
+                let gesture = std::mem::take(&mut m.photo);
                 if let Some(edge) = m.edge_press.take() {
                     m.press_up(edge, Instant::now());
                     m.sync_anim_timer(hwnd);
-                    if is_up { let _ = ReleaseCapture(); }
-                    if is_up && gesture.clean_click() && m.layout().edge_hit(m.mouse) == Some(edge) {
+                    if is_up {
+                        let _ = ReleaseCapture();
+                    }
+                    if is_up && gesture.clean_click() && m.layout().edge_hit(m.mouse) == Some(edge)
+                    {
                         self.act(edge);
                     }
                     redraw(hwnd);
@@ -1770,9 +1856,10 @@ impl App {
             WM_SETCURSOR if lp.0 as u16 == HTCLIENT as u16 => {
                 let cursor = if m.info.is_resizing() {
                     IDC_SIZEWE
-                } else if m.hover().is_some() || m.film_cell(m.mouse).is_some() {
-                    IDC_HAND
-                } else if m.info_close_at(m.mouse) {
+                } else if m.hover().is_some()
+                    || m.film_cell(m.mouse).is_some()
+                    || m.info_close_at(m.mouse)
+                {
                     IDC_HAND
                 } else if m.info_resize_at(m.mouse) {
                     IDC_SIZEWE
@@ -1801,13 +1888,19 @@ impl App {
                 let _ = PostMessageW(Some(hwnd), APP_MENU, WPARAM(0), lp);
             }
             WM_CONTEXTMENU => {
-                let mut pt = POINT { x: p.0 as i32, y: p.1 as i32 };
+                let mut pt = POINT {
+                    x: p.0 as i32,
+                    y: p.1 as i32,
+                };
                 if lp.0 == -1 {
                     if m.files.is_empty() {
                         let _ = PostMessageW(Some(hwnd), APP_MENU, WPARAM(0), lp);
                     } else {
                         let center = m.layout().content_center();
-                        let mut pt = POINT { x: (center.0 * m.dpi) as i32, y: (center.1 * m.dpi) as i32 };
+                        let mut pt = POINT {
+                            x: (center.0 * m.dpi) as i32,
+                            y: (center.1 * m.dpi) as i32,
+                        };
                         let _ = ClientToScreen(hwnd, &mut pt);
                         m.post_photo_menu(hwnd, pt, false);
                     }
@@ -1818,8 +1911,11 @@ impl App {
                     let logical = Point(pt.x as f32 / m.dpi, pt.y as f32 / m.dpi);
                     if !l.full && pt.y >= 0 && (pt.y as f32 / m.dpi) < caption::HEIGHT {
                         let _ = PostMessageW(Some(hwnd), APP_MENU, WPARAM(0), lp);
-                    } else if !m.files.is_empty() && !m.over_chrome(logical)
-                        && !m.info.is_resizing() && !m.photo.active && !m.film.is_capturing()
+                    } else if !m.files.is_empty()
+                        && !m.over_chrome(logical)
+                        && !m.info.is_resizing()
+                        && !m.photo.active
+                        && !m.film.is_capturing()
                     {
                         m.post_photo_menu(hwnd, screen, false);
                     } else {
@@ -2081,7 +2177,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(0);
         }
         if msg == PHOTO_MENU {
-            let pt = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
+            let pt = POINT {
+                x: lp.0 as i16 as i32,
+                y: (lp.0 >> 16) as i16 as i32,
+            };
             viewer_menu::popup(hwnd, cell, pt, wp.0 != 0);
             return LRESULT(0);
         }
@@ -2096,9 +2195,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     !app.m.files.is_empty() && !app.m.error,
                 )
             };
-            let mut pt = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
+            let mut pt = POINT {
+                x: lp.0 as i16 as i32,
+                y: (lp.0 >> 16) as i16 as i32,
+            };
             if lp.0 == -1 {
-                pt = POINT { x: 12, y: caption::HEIGHT as i32 };
+                pt = POINT {
+                    x: 12,
+                    y: caption::HEIGHT as i32,
+                };
                 let _ = ClientToScreen(hwnd, &mut pt);
             }
             match settings::popup(hwnd, pt, lang, preference, info_available) {
@@ -2106,7 +2211,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     cell.borrow_mut().m.set_theme_preference(hwnd, preference)
                 }
                 Some(settings::Command::About) => {
-                    if settings::about(hwnd, lang) { update::check(hwnd, cell); }
+                    if settings::about(hwnd, lang) {
+                        update::check(hwnd, cell);
+                    }
                 }
                 Some(settings::Command::Update) => update::check(hwnd, cell),
                 Some(settings::Command::Info) => cell.borrow_mut().toggle_info(),
@@ -2155,7 +2262,9 @@ unsafe fn run() -> Result<()> {
     };
     let monitors = work_areas();
     let saved_window = settings::load_window().filter(|memory| memory.usable_on(&monitors));
-    let initial = saved_window.map(|memory| memory.rect).unwrap_or(default_rect);
+    let initial = saved_window
+        .map(|memory| memory.rect)
+        .unwrap_or(default_rect);
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         class,
@@ -2201,7 +2310,9 @@ unsafe fn run() -> Result<()> {
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, &app as *const _ as isize);
     DragAcceptFiles(hwnd, true);
-    app.borrow().library.open(std::env::args_os().skip(1).map(PathBuf::from).collect());
+    app.borrow()
+        .library
+        .open(std::env::args_os().skip(1).map(PathBuf::from).collect());
     let _ = ShowWindow(
         hwnd,
         if saved_window.is_some_and(|memory| memory.maximized) {
@@ -2268,6 +2379,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn sorting_tracks_current_file_without_resetting_view_or_decode() {
         let mut m = Model::default();
         m.files = vec!["a.jpg".into(), "b.jpg".into(), "c.jpg".into()];
@@ -2282,7 +2394,10 @@ mod tests {
         m.view.zoom(1., Point(230., 250.));
         let pan = m.view.pan;
         let scale = m.view.scale();
-        let order = collection::Order { field: collection::Field::Size, descending: true };
+        let order = collection::Order {
+            field: collection::Field::Size,
+            descending: true,
+        };
         assert!(m.reorder(vec!["c.jpg".into(), "b.jpg".into(), "a.jpg".into()], order));
         assert_eq!(m.index, 0);
         assert_eq!(m.order, Some(order));
@@ -2295,10 +2410,15 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn paging_holds_visible_text_until_matching_pixels_arrive() {
         let mut m = Model::default();
         m.files = vec!["first.jpg".into(), "second.jpg".into(), "third.jpg".into()];
-        m.pixels = Some(Arc::new(photos::Pixels { w: 1, h: 1, data: vec![0; 4] }));
+        m.pixels = Some(Arc::new(photos::Pixels {
+            w: 1,
+            h: 1,
+            data: vec![0; 4],
+        }));
         m.shown = Some(0);
         m.remember_caption();
         m.info.set_open(true, Instant::now());
@@ -2326,7 +2446,14 @@ mod tests {
 
     #[test]
     fn menu_messages_do_not_intercept_playback_or_decode_replies() {
-        for msg in [playback::FRAME, photos::READY, photos::thumbnails::READY, info::READY, PICK, TOGGLE] {
+        for msg in [
+            playback::FRAME,
+            photos::READY,
+            photos::thumbnails::READY,
+            info::READY,
+            PICK,
+            TOGGLE,
+        ] {
             assert_ne!(msg, APP_MENU);
             assert_ne!(msg, PHOTO_MENU);
         }
@@ -2354,11 +2481,26 @@ mod tests {
 
     #[test]
     fn chrome_visibility_depends_on_motion_and_idle_not_clicks() {
-        assert_eq!(chrome_after_pointer(ChromeMode::AutoHidden, false, false), (ChromeMode::AutoHidden, None));
-        assert_eq!(chrome_after_pointer(ChromeMode::AutoHidden, true, false), (ChromeMode::Visible, Some(HIDE_DELAY)));
-        assert_eq!(chrome_after_pointer(ChromeMode::Visible, true, false), (ChromeMode::Visible, Some(HIDE_DELAY)));
-        assert_eq!(chrome_after_pointer(ChromeMode::Visible, false, false), (ChromeMode::Visible, None));
-        assert_eq!(chrome_after_pointer(ChromeMode::Visible, false, true), (ChromeMode::Visible, Some(HIDE_DELAY)));
+        assert_eq!(
+            chrome_after_pointer(ChromeMode::AutoHidden, false, false),
+            (ChromeMode::AutoHidden, None)
+        );
+        assert_eq!(
+            chrome_after_pointer(ChromeMode::AutoHidden, true, false),
+            (ChromeMode::Visible, Some(HIDE_DELAY))
+        );
+        assert_eq!(
+            chrome_after_pointer(ChromeMode::Visible, true, false),
+            (ChromeMode::Visible, Some(HIDE_DELAY))
+        );
+        assert_eq!(
+            chrome_after_pointer(ChromeMode::Visible, false, false),
+            (ChromeMode::Visible, None)
+        );
+        assert_eq!(
+            chrome_after_pointer(ChromeMode::Visible, false, true),
+            (ChromeMode::Visible, Some(HIDE_DELAY))
+        );
         assert_eq!(HIDE_DELAY, 3000);
     }
 

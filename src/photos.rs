@@ -31,9 +31,15 @@ pub const READY: u32 = WM_APP + 1;
 #[path = "thumbnails.rs"]
 pub mod thumbnails;
 
-pub unsafe fn choose(hwnd: HWND, lang: usize, initial: Option<&Path>, folder: bool) -> Result<Vec<PathBuf>> {
+pub unsafe fn choose(
+    hwnd: HWND,
+    lang: usize,
+    initial: Option<&Path>,
+    folder: bool,
+) -> Result<Vec<PathBuf>> {
     let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-    let options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT;
+    let options =
+        dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT;
     if folder {
         dialog.SetOptions(options | FOS_PICKFOLDERS)?;
         dialog.SetTitle(&HSTRING::from(OPEN_FOLDER[lang]))?;
@@ -43,13 +49,22 @@ pub unsafe fn choose(hwnd: HWND, lang: usize, initial: Option<&Path>, folder: bo
         let images = HSTRING::from(IMAGES[lang]);
         let all = HSTRING::from(ALL[lang]);
         dialog.SetFileTypes(&[
-            Common::COMDLG_FILTERSPEC { pszName: PCWSTR(images.as_ptr()), pszSpec: PCWSTR(pattern.as_ptr()) },
-            Common::COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: w!("*.*") },
+            Common::COMDLG_FILTERSPEC {
+                pszName: PCWSTR(images.as_ptr()),
+                pszSpec: PCWSTR(pattern.as_ptr()),
+            },
+            Common::COMDLG_FILTERSPEC {
+                pszName: PCWSTR(all.as_ptr()),
+                pszSpec: w!("*.*"),
+            },
         ])?;
     }
     if let Some(dir) = initial {
-        let item: Result<IShellItem> = SHCreateItemFromParsingName(&HSTRING::from(dir.as_os_str()), None);
-        if let Ok(item) = item { let _ = dialog.SetFolder(&item); }
+        let item: Result<IShellItem> =
+            SHCreateItemFromParsingName(&HSTRING::from(dir.as_os_str()), None);
+        if let Ok(item) = item {
+            let _ = dialog.SetFolder(&item);
+        }
     }
     dialog.Show(Some(hwnd))?;
     let items = dialog.GetResults()?;
@@ -68,7 +83,9 @@ pub unsafe fn dropped(drop: HDROP) -> Vec<PathBuf> {
     for i in 0..count {
         let mut path = vec![0; DragQueryFileW(drop, i, None) as usize + 1];
         let len = DragQueryFileW(drop, i, Some(&mut path));
-        if len > 0 { paths.push(OsString::from_wide(&path[..len as usize]).into()); }
+        if len > 0 {
+            paths.push(OsString::from_wide(&path[..len as usize]).into());
+        }
     }
     DragFinish(drop);
     paths
@@ -428,8 +445,16 @@ mod tests {
     #[test]
     fn shell_drop_reads_every_unicode_path_in_order() {
         use windows::Win32::System::Memory::*;
-        let names = [r"D:\测试 文件夹", r"D:\其他\多图.jpg", r"D:\其他\第三张.png"];
-        let list: Vec<u16> = names.iter().flat_map(|s| s.encode_utf16().chain([0])).chain([0]).collect();
+        let names = [
+            r"D:\测试 文件夹",
+            r"D:\其他\多图.jpg",
+            r"D:\其他\第三张.png",
+        ];
+        let list: Vec<u16> = names
+            .iter()
+            .flat_map(|s| s.encode_utf16().chain([0]))
+            .chain([0])
+            .collect();
         unsafe {
             let offset = size_of::<DROPFILES>();
             let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, offset + list.len() * 2).unwrap();
@@ -465,8 +490,7 @@ mod tests {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
             let p = decode(Path::new("tests/fixtures/pattern.jpg"), None).unwrap();
             assert_eq!((p.w, p.h), (1024, 968));
-            let png =
-                decode(Path::new("assets/neolinks-icon.png"), None).unwrap();
+            let png = decode(Path::new("assets/neolinks-icon.png"), None).unwrap();
             assert!(png.data.as_chunks::<4>().0.iter().any(|px| px[3] == 0));
             assert!(decode(Path::new("Cargo.toml"), None).is_err());
             CoUninitialize();

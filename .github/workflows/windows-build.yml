@@ -1,6 +1,9 @@
-name: Windows manual build and verification
+name: Windows build and verification
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 # No signing credentials, release publication or write access to the repository.
@@ -23,6 +26,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install Rust toolchain (matches rust-toolchain.toml)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.101.0-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+      - name: Format and lint checks
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:RUSTUP_TOOLCHAIN = '1.101.0-x86_64-pc-windows-msvc'
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE) { throw 'Formatting check failed' }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE) { throw 'Clippy check failed' }
       - name: Build and test Windows x64
         run: |
           $ErrorActionPreference = 'Stop'
@@ -31,9 +47,7 @@ jobs:
           if (!$vs) { throw 'Visual Studio C++ SDK missing' }
           & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           Get-Command link.exe, rc.exe, python.exe -ErrorAction Stop | Select-Object Name, Source
-          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
-          if ($LASTEXITCODE) { throw 'Rust installation failed' }
-          $env:RUSTUP_TOOLCHAIN = '1.100.1-x86_64-pc-windows-msvc'
+          $env:RUSTUP_TOOLCHAIN = '1.101.0-x86_64-pc-windows-msvc'
           # Windows Server may require Media Foundation to run the real video decoder test.
           Import-Module ServerManager -ErrorAction Stop
           $mf = Get-WindowsFeature Server-Media-Foundation

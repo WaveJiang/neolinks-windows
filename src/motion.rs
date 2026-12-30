@@ -221,8 +221,7 @@ pub fn detect(path: &Path) -> Option<Clip> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    pub const VIDEO: &[u8] =
-        include_bytes!("../tests/fixtures/sdr_avc.mp4");
+    pub const VIDEO: &[u8] = include_bytes!("../tests/fixtures/sdr_avc.mp4");
     #[test]
     fn embedded_and_paired() {
         let dir = std::env::temp_dir().join(format!("neolinks-live-{}", std::process::id()));

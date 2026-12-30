@@ -6,7 +6,7 @@
 
 use crate::{
     anim::fast_out_slow_in,
-    paint::{self, Palette, Painter},
+    paint::{self, Painter, Palette},
     photos::{
         self,
         thumbnails::{Reply, Worker},
@@ -108,9 +108,7 @@ fn columns_for_width(width: f32) -> usize {
 pub fn layout(l: Layout, count: usize, scroll: f32) -> StripLayout {
     let area_left = l.left;
     let area_width = (l.w - area_left).max(0.);
-    let max_width = (area_width - STRIP_MARGIN * 2.)
-        .max(PADDING * 2. + CELL)
-        .min(MAX_STRIP_WIDTH);
+    let max_width = (area_width - STRIP_MARGIN * 2.).clamp(PADDING * 2. + CELL, MAX_STRIP_WIDTH);
     let max_columns = columns_for_width(max_width - SORT_SPACE);
     let columns = max_columns.min(count);
     let inner_width = if columns == 0 {
@@ -198,9 +196,8 @@ pub fn cell_at(strip: &StripLayout, p: Point) -> Option<usize> {
     if !strip.viewport.contains(p) {
         return None;
     }
-    visible_indices(strip).find(|&index| {
-        cell_rect(strip, index).is_some_and(|rect| rect.contains(p))
-    })
+    visible_indices(strip)
+        .find(|&index| cell_rect(strip, index).is_some_and(|rect| rect.contains(p)))
 }
 
 /// Scroll offset that centers `index` in whole-cell grid steps, clamped so the
@@ -226,9 +223,7 @@ pub fn ensure_visible(strip: &StripLayout, scroll: f32, index: usize) -> f32 {
     let columns = strip.columns;
     let max_start = strip.count.saturating_sub(columns);
     let current = if scroll.is_finite() {
-        (scroll / SCROLL_STEP)
-            .round()
-            .clamp(0., max_start as f32) as usize
+        (scroll / SCROLL_STEP).round().clamp(0., max_start as f32) as usize
     } else {
         0
     };
@@ -677,13 +672,7 @@ impl Filmstrip {
     /// Follow the main viewer selection. `Center` is used when first expanding,
     /// paging or jumping; `Ensure` is used after clicking a filmstrip cell and
     /// only adjusts when the clicked cell is clipped.
-    pub fn follow(
-        &mut self,
-        l: Layout,
-        files: &[PathBuf],
-        index: usize,
-        follow: Follow,
-    ) {
+    pub fn follow(&mut self, l: Layout, files: &[PathBuf], index: usize, follow: Follow) {
         if !self.open || files.len() <= 1 {
             self.cancel_requests();
             return;
@@ -708,10 +697,7 @@ impl Filmstrip {
     }
 
     pub fn drain_replies(&self) -> Vec<Reply> {
-        self.worker
-            .as_ref()
-            .map(Worker::drain)
-            .unwrap_or_default()
+        self.worker.as_ref().map(Worker::drain).unwrap_or_default()
     }
 
     pub fn on_reply(&mut self, reply: Reply) -> bool {
@@ -763,13 +749,7 @@ unsafe fn draw_selection(painter: &Painter, cell: Rect, palette: &Palette) {
 unsafe fn draw_live_badge(painter: &Painter, cell: Rect) {
     let badge = live_badge_rect(cell);
     painter.fill_alpha(d2d_rect(badge), LIVE_BADGE / 2., 0x111821, 0.72);
-    painter.stroke_alpha(
-        d2d_rect(badge),
-        LIVE_BADGE / 2.,
-        0xffffff,
-        0.18,
-        0.8,
-    );
+    painter.stroke_alpha(d2d_rect(badge), LIVE_BADGE / 2., 0xffffff, 0.18, 0.8);
     let center = badge.center();
     let ring = Rect {
         left: center.0 - LIVE_RING_RADIUS,
@@ -777,13 +757,7 @@ unsafe fn draw_live_badge(painter: &Painter, cell: Rect) {
         width: LIVE_RING_RADIUS * 2.,
         height: LIVE_RING_RADIUS * 2.,
     };
-    painter.stroke_alpha(
-        d2d_rect(ring),
-        LIVE_RING_RADIUS,
-        0xffffff,
-        0.92,
-        1.1,
-    );
+    painter.stroke_alpha(d2d_rect(ring), LIVE_RING_RADIUS, 0xffffff, 0.92, 1.1);
     for (x, y) in live_dot_positions(center) {
         let dot = Rect {
             left: x - LIVE_DOT_RADIUS,
@@ -926,16 +900,37 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
     let hover = m.hover() == Some(b.action);
     let color = if hover { palette.accent } else { palette.ink };
     let s = m.press_scale(b.action);
-    painter.line(b.x - 21., b.y - 13., b.x - 21., b.y + 13., palette.divider, 0.7, 1.);
+    painter.line(
+        b.x - 21.,
+        b.y - 13.,
+        b.x - 21.,
+        b.y + 13.,
+        palette.divider,
+        0.7,
+        1.,
+    );
     if hover {
-        painter.fill_alpha(d2d_rect(Rect {left:b.x-16., top:b.y-17., width:32., height:34.}),
-            9., palette.accent, 0.12);
+        painter.fill_alpha(
+            d2d_rect(Rect {
+                left: b.x - 16.,
+                top: b.y - 17.,
+                width: 32.,
+                height: 34.,
+            }),
+            9.,
+            palette.accent,
+            0.12,
+        );
     }
     for (i, width) in [10., 7., 4.].into_iter().enumerate() {
         let y = b.y + (i as f32 - 1.) * 5. * s;
         painter.line(b.x - 9. * s, y, b.x + (width - 9.) * s, y, color, 1., 1.5);
     }
-    let dir = if m.order.is_some_and(|o| o.descending) { 1. } else { -1. };
+    let dir = if m.order.is_some_and(|o| o.descending) {
+        1.
+    } else {
+        -1.
+    };
     let x = b.x + 6. * s;
     let y = b.y + dir * 6. * s;
     painter.line(x, b.y - 6. * s, x, b.y + 6. * s, color, 1., 1.5);
@@ -944,7 +939,13 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
     }
     painter.pop_clip();
     if hover && m.tip.visible() {
-        painter.tooltip(l, palette, b.x, b.y - 54., &b.action.label(m.lang, l.full, dark));
+        painter.tooltip(
+            l,
+            palette,
+            b.x,
+            b.y - 54.,
+            &b.action.label(m.lang, l.full, dark),
+        );
     }
     painter.set_alpha(base_alpha);
 }
@@ -983,12 +984,7 @@ mod tests {
         }
     }
 
-    fn probe(
-        id: u64,
-        path: &str,
-        pixels: Option<Arc<photos::Pixels>>,
-        live: bool,
-    ) -> Reply {
+    fn probe(id: u64, path: &str, pixels: Option<Arc<photos::Pixels>>, live: bool) -> Reply {
         Reply {
             id,
             path: PathBuf::from(path),
@@ -1008,8 +1004,10 @@ mod tests {
         assert!(last.left >= strip.viewport.left - 0.001);
         assert!(last.right() <= strip.viewport.right() + 0.001);
         assert!((first.left - strip.viewport.left).abs() < 0.001 || strip.scroll > 0.);
-        assert!((last.right() - strip.viewport.right()).abs() < 0.001
-            || strip.scroll < strip.max_scroll);
+        assert!(
+            (last.right() - strip.viewport.right()).abs() < 0.001
+                || strip.scroll < strip.max_scroll
+        );
     }
 
     #[test]
@@ -1041,7 +1039,10 @@ mod tests {
             assert!((strip.viewport.left - strip.strip.left - PADDING).abs() < 0.001);
             let visible = visible_indices(&strip);
             assert_eq!(visible.end - visible.start, strip.columns);
-            assert!(visible.end - visible.start < 50, "only visible cells render");
+            assert!(
+                visible.end - visible.start < 50,
+                "only visible cells render"
+            );
             let cell = cell_rect(&strip, 0).unwrap();
             assert_eq!((cell.width, cell.height), (CELL, CELL));
             assert_eq!(cell.top - strip.strip.top, PADDING);
@@ -1105,7 +1106,10 @@ mod tests {
             assert_eq!(cell_at(&strip, cell.center()), Some(index));
         }
         assert_eq!(
-            cell_at(&strip, Point(strip.viewport.left - 1., strip.viewport.top + 1.)),
+            cell_at(
+                &strip,
+                Point(strip.viewport.left - 1., strip.viewport.top + 1.)
+            ),
             None
         );
         let end = layout(l, 50, 100_000.);
@@ -1318,11 +1322,7 @@ mod tests {
         let bytes = pixel_bytes(&p);
         let mut cache = ThumbCache::with_limits(bytes * 2, 10);
         for index in 0..3 {
-            assert!(cache.apply(cover(
-                1,
-                &format!("{index}.jpg"),
-                Some(p.clone())
-            )));
+            assert!(cache.apply(cover(1, &format!("{index}.jpg"), Some(p.clone()))));
         }
         assert_eq!(cache.entries.len(), 2);
         assert!(cache.bytes <= bytes * 2);
@@ -1418,6 +1418,7 @@ mod tests {
             );
             assert!((x - expected.0).abs() < 0.001 && (y - expected.1).abs() < 0.001);
         }
-        assert!(LIVE_RING_RADIUS + 1. < LIVE_BADGE / 2.);
+        #[allow(clippy::assertions_on_constants)]
+        const _: () = assert!(LIVE_RING_RADIUS + 1. < LIVE_BADGE / 2.);
     }
 }
