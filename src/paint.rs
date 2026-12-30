@@ -490,8 +490,8 @@ pub struct Painter {
     text_tick: u64,
     mip_worker: crate::mip::MipWorker,
     mip_bitmaps: Vec<ID2D1Bitmap>,
-    mip_token: u64,
-    mip_requested: bool,
+    mip_serial: Option<u64>,
+    mip_requested_serial: Option<u64>,
 }
 
 const TEXT_CACHE_LIMIT: usize = 512;
@@ -830,8 +830,8 @@ impl Painter {
             text_tick: 0,
             mip_worker: crate::mip::MipWorker::new(hwnd),
             mip_bitmaps: Vec::new(),
-            mip_token: 0,
-            mip_requested: false,
+            mip_serial: None,
+            mip_requested_serial: None,
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -2131,7 +2131,6 @@ impl Painter {
             (None, Some(_)) => true,
             _ => false,
         };
-        self.mip_token = m.image_serial;
         if self.image.as_ref().map(|p| p.0) != m.shown || bitmap_mismatch {
             if let (Some(id), Some(p)) = (m.shown, &m.pixels) {
                 let properties = D2D1_BITMAP_PROPERTIES {
@@ -2159,21 +2158,34 @@ impl Painter {
                 bmp.CopyFromMemory(None, p.data.as_ptr().cast(), p.w * 4)?;
                 self.image_serial = m.image_serial;
             }
-            if m.gif.animated {
-                self.mip_bitmaps.clear();
-            }
         }
-        if !m.gif.animated && !self.mip_requested && m.shown.is_some() {
+        // Invalidate mip levels as soon as the base texture changes (new photo,
+        // preview -> full replacement or GIF frame) so a previous photo's mips
+        // can never be drawn over the current one.
+        if self.mip_serial != Some(self.image_serial) {
+            self.mip_bitmaps.clear();
+            self.mip_serial = None;
+        }
+        if !m.gif.animated && !m.preview_only && m.live.frame.is_none() && m.shown.is_some() {
             if let Some(p) = &m.pixels {
-                self.mip_worker.submit(self.mip_token, p);
-                self.mip_requested = true;
+                if self.mip_requested_serial != Some(m.image_serial) {
+                    self.mip_worker.submit(m.image_serial, p);
+                    self.mip_requested_serial = Some(m.image_serial);
+                }
             }
         }
         for (token, mips) in self.mip_worker.drain() {
-            if token != self.mip_token || m.gif.animated {
+            if !crate::mip::mip_serial_valid(
+                Some(token),
+                self.image_serial,
+                m.image_serial,
+                m.shown.is_some(),
+                m.gif.animated,
+                m.live.frame.is_some(),
+            ) || self.mip_requested_serial != Some(token)
+            {
                 continue;
             }
-            self.mip_bitmaps.clear();
             let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -2182,6 +2194,7 @@ impl Painter {
                 dpiX: 96.,
                 dpiY: 96.,
             };
+            let mut built = Vec::with_capacity(mips.len());
             for mp in mips {
                 if let Ok(bmp) = self.rt.CreateBitmap(
                     D2D_SIZE_U {
@@ -2192,9 +2205,15 @@ impl Painter {
                     mp.w * 4,
                     &props,
                 ) {
-                    self.mip_bitmaps.push(bmp);
+                    built.push(bmp);
                 }
             }
+            self.mip_bitmaps = built;
+            self.mip_serial = if self.mip_bitmaps.is_empty() {
+                None
+            } else {
+                Some(token)
+            };
         }
         if let Some(frame) = &m.live.frame {
             let p = &frame.pixels;
@@ -2286,20 +2305,27 @@ impl Painter {
             dest.top = snap(dest.top);
             dest.right = dest.left + w;
             dest.bottom = dest.top + h;
-            let chosen =
-                if m.live.frame.is_none() && !m.gif.animated && !self.mip_bitmaps.is_empty() {
-                    let base = image.GetPixelSize();
-                    let dims: Vec<(u32, u32)> = self
-                        .mip_bitmaps
-                        .iter()
-                        .map(|b| (b.GetPixelSize().width, b.GetPixelSize().height))
-                        .collect();
-                    crate::mip::select_mip((base.width, base.height), &dims, w, h)
-                        .and_then(|i| self.mip_bitmaps.get(i))
-                        .unwrap_or(image)
-                } else {
-                    image
-                };
+            let chosen = if !self.mip_bitmaps.is_empty()
+                && crate::mip::mip_serial_valid(
+                    self.mip_serial,
+                    self.image_serial,
+                    m.image_serial,
+                    m.shown.is_some(),
+                    m.gif.animated,
+                    m.live.frame.is_some(),
+                ) {
+                let base = image.GetPixelSize();
+                let dims: Vec<(u32, u32)> = self
+                    .mip_bitmaps
+                    .iter()
+                    .map(|b| (b.GetPixelSize().width, b.GetPixelSize().height))
+                    .collect();
+                crate::mip::select_mip((base.width, base.height), &dims, w, h)
+                    .and_then(|i| self.mip_bitmaps.get(i))
+                    .unwrap_or(image)
+            } else {
+                image
+            };
             self.rt.DrawBitmap(
                 chosen,
                 Some(&dest),

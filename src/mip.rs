@@ -61,6 +61,24 @@ pub fn select_mip(
     best.0
 }
 
+/// Pure validity rule for using mip levels: they must belong to the exact
+/// `image_serial` whose pixels are currently uploaded in the base texture, and
+/// static-image drawing must be active (not GIF frames or Live video frames).
+pub fn mip_serial_valid(
+    mip_serial: Option<u64>,
+    texture_serial: u64,
+    model_serial: u64,
+    shown: bool,
+    gif_animated: bool,
+    live_frame: bool,
+) -> bool {
+    shown
+        && !gif_animated
+        && !live_frame
+        && texture_serial == model_serial
+        && mip_serial == Some(texture_serial)
+}
+
 pub fn build_mips(cancel: &AtomicU64, token: u64, pixels: &Pixels) -> Vec<Arc<Pixels>> {
     if pixels.w.max(pixels.h) < MIN_BASE_EDGE || cancel.load(Ordering::Acquire) != token {
         return Vec::new();
@@ -205,6 +223,20 @@ mod tests {
         assert_eq!(select_mip(base, &dims, 1500., 1000.), Some(1));
         assert_eq!(select_mip(base, &dims, 600., 400.), Some(2));
         assert_eq!(select_mip(base, &[], 100., 100.), None);
+    }
+
+    #[test]
+    fn mip_serial_matches_only_same_texture_pixels() {
+        assert!(mip_serial_valid(Some(5), 5, 5, true, false, false));
+        // New photo B displayed with stale mip levels from photo A:
+        assert!(!mip_serial_valid(Some(5), 6, 6, true, false, false));
+        assert!(!mip_serial_valid(Some(5), 5, 6, true, false, false));
+        // Base texture not yet uploaded to the current model serial:
+        assert!(!mip_serial_valid(Some(6), 5, 6, true, false, false));
+        assert!(!mip_serial_valid(Some(5), 5, 5, false, false, false));
+        assert!(!mip_serial_valid(Some(5), 5, 5, true, true, false));
+        assert!(!mip_serial_valid(Some(5), 5, 5, true, false, true));
+        assert!(!mip_serial_valid(None, 0, 0, false, false, false));
     }
 
     #[test]
