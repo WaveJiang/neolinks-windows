@@ -418,6 +418,9 @@ impl App {
                     }
                 }
             }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                uia::update_snapshot(&self.uia, m, hwnd);
+            }
             collection::READY => {
                 if let Some(change) = self.library.take() {
                     self.apply_collection(change);
@@ -1201,7 +1204,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if let Ok(app) = cell.try_borrow() {
                     app.library.open(paths);
                 }
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
                 let _ = SetForegroundWindow(hwnd);
                 redraw(hwnd);
                 return LRESULT(1);
@@ -1306,10 +1313,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 unsafe fn run() -> Result<()> {
     let cli_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    if settings::load_single_window()
-        && !cli_paths.is_empty()
-        && single_window::forward_to_running(&cli_paths)
-    {
+    if settings::load_single_window() && single_window::forward_to_running(&cli_paths) {
         return Ok(());
     }
     let instance = GetModuleHandleW(None)?.into();

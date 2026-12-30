@@ -41,7 +41,7 @@ use windows::{
                 UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
                 UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
                 UIA_IsEnabledPropertyId, UIA_IsInvokePatternAvailablePropertyId,
-                UIA_IsKeyboardFocusablePropertyId, UIA_NamePropertyId,
+                UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_NamePropertyId,
                 UIA_NativeWindowHandlePropertyId, UIA_WindowControlTypeId, UiaAppendRuntimeId,
                 UiaRect, UiaRootObjectId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
             },
@@ -77,6 +77,7 @@ pub(crate) struct UiaNode {
     pub automation_id: String,
     pub name: String,
     pub enabled: bool,
+    pub offscreen: bool,
     pub rect: UiaRect,
 }
 
@@ -84,6 +85,7 @@ pub(crate) struct UiaNode {
 pub(crate) struct UiaSnapshot {
     pub window_rect: UiaRect,
     pub window_name: String,
+    pub window_focused: bool,
     pub focused: Option<u32>,
     pub nodes: Vec<UiaNode>,
 }
@@ -193,17 +195,31 @@ pub(crate) fn build_snapshot(m: &Model, hwnd: HWND) -> UiaSnapshot {
     let full = m.layout().full;
     let dark = m.theme.dark();
     let lang = m.lang;
+    let chrome_alpha = m.chrome_alpha();
+    let layout_empty = m.layout().empty;
     let nodes = m
         .focusables()
         .into_iter()
         .map(|b| {
             let left = origin.x as f64 + (b.x - b.width / 2.) as f64;
             let top = origin.y as f64 + (b.y - b.height / 2.) as f64;
+            // Toolbar and LIVE badge buttons fade out with chrome; info panel
+            // controls and welcome-screen buttons stay visible independently.
+            let stays_visible = matches!(
+                b.action,
+                Action::CloseInfo
+                    | Action::CopyName
+                    | Action::CopyPath
+                    | Action::RevealFile
+                    | Action::OpenMap
+            );
+            let offscreen = !stays_visible && !layout_empty && chrome_alpha <= 0.01;
             UiaNode {
                 action_index: b.action.index() as u32,
                 automation_id: format!("NeoLinks.Button.{}", action_key(b.action)),
                 name: b.action.caption(lang, full, dark).0.to_string(),
                 enabled: true,
+                offscreen,
                 rect: UiaRect {
                     left,
                     top,
@@ -213,9 +229,12 @@ pub(crate) fn build_snapshot(m: &Model, hwnd: HWND) -> UiaSnapshot {
             }
         })
         .collect();
+    // UI thread only: real Win32 keyboard focus of our window.
+    let window_focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == hwnd;
     UiaSnapshot {
         window_rect,
         window_name: "NeoLinks".to_string(),
+        window_focused,
         focused: m.focus.map(|a| a.index() as u32),
         nodes,
     }
@@ -312,6 +331,7 @@ fn root_fallback_node() -> UiaNode {
         automation_id: WINDOW_AUTOMATION_ID.to_string(),
         name: "NeoLinks".to_string(),
         enabled: true,
+        offscreen: false,
         rect: UiaRect::default(),
     }
 }
@@ -359,14 +379,23 @@ fn property_variant(p: &Provider, snapshot: &UiaSnapshot, property: i32) -> Opti
         x if x == UIA_IsControlElementPropertyId.0 || x == UIA_IsContentElementPropertyId.0 => {
             Some(VARIANT::from(true))
         }
-        x if x == UIA_IsKeyboardFocusablePropertyId.0 => Some(VARIANT::from(true)),
+        x if x == UIA_IsKeyboardFocusablePropertyId.0 => Some(VARIANT::from(if p.is_root {
+            true
+        } else {
+            node.as_ref().map(|n| n.enabled).unwrap_or(false)
+        })),
         x if x == UIA_IsEnabledPropertyId.0 => Some(VARIANT::from(if p.is_root {
             true
         } else {
             node.map(|n| n.enabled).unwrap_or(false)
         })),
+        x if x == UIA_IsOffscreenPropertyId.0 => Some(VARIANT::from(if p.is_root {
+            false
+        } else {
+            node.as_ref().map(|n| n.offscreen).unwrap_or(true)
+        })),
         x if x == UIA_HasKeyboardFocusPropertyId.0 => Some(VARIANT::from(if p.is_root {
-            snapshot.focused.is_none()
+            snapshot.window_focused && snapshot.focused.is_none()
         } else {
             snapshot.focused == Some(p.action_index)
         })),
@@ -743,11 +772,20 @@ unsafe extern "system" fn root_get_focus(this: *mut c_void, out: *mut *mut c_voi
         return E_POINTER;
     }
     let base = &*base_from_root(this);
-    let focused = lock_snapshot(&base.shared).focused;
+    let (focused, window_focused) = {
+        let snap = lock_snapshot(&base.shared);
+        (snap.focused, snap.window_focused)
+    };
     if let Some(action_index) = focused {
         if let Some(btn) = button_from_snapshot(base.hwnd, &base.shared, action_index) {
             out.write(frag_ptr(btn));
         }
+    } else if window_focused {
+        // Window itself holds keyboard focus (no focused button ring): return the
+        // root's own fragment interface (IRawElementProviderFragment*).
+        let raw_base = base_from_root(this);
+        add_ref_base(raw_base);
+        out.write(frag_ptr(raw_base));
     }
     S_OK_VALUE
 }
@@ -926,6 +964,7 @@ mod tests {
                     automation_id: format!("NeoLinks.Button.{name}"),
                     name: name.to_string(),
                     enabled: true,
+                    offscreen: false,
                     rect: UiaRect {
                         left,
                         top: 20.,
@@ -943,6 +982,7 @@ mod tests {
                 height: 400.,
             },
             window_name: "NeoLinks".to_string(),
+            window_focused: true,
             focused: Some(11),
             nodes,
         }
@@ -954,6 +994,7 @@ mod tests {
             automation_id: format!("NeoLinks.Button.{name}"),
             name: name.to_string(),
             enabled: true,
+            offscreen: false,
             rect: UiaRect {
                 left,
                 top: 20.,
@@ -1104,6 +1145,50 @@ mod tests {
 
             assert_eq!(simple_release(simple_ptr(stale)), 0);
             assert_eq!(simple_release(simple_ptr(btn)), 0);
+        }
+    }
+
+    #[test]
+    fn uia_offscreen_and_root_focus_track_snapshot_state() {
+        unsafe {
+            let snap = sample_snapshot();
+            let shared = shared();
+            *lock_snapshot(&shared) = snap.clone();
+            let root = new_root(HWND::default(), shared.clone());
+            let btn = new_button(HWND::default(), shared, button_fallback(11, "B", 150.));
+
+            let prop_bool = |p: *mut Provider, id: i32| -> bool {
+                let snap_ref = &*lock_snapshot(&(*p).shared);
+                let v = property_variant(&*p, snap_ref, id).expect("property supported");
+                assert_eq!(v.vt(), windows::Win32::System::Variant::VT_BOOL);
+                v.Anonymous.Anonymous.Anonymous.boolVal.0 != 0
+            };
+
+            // Root has internal button focus (11): root itself is not focused.
+            assert!(!prop_bool(root, UIA_HasKeyboardFocusPropertyId.0));
+            // Focused button reports focus.
+            assert!(prop_bool(btn, UIA_HasKeyboardFocusPropertyId.0));
+
+            // No internal button focus + real window focus -> root is focused.
+            {
+                let mut s = lock_snapshot(&(*root).shared);
+                s.focused = None;
+                s.window_focused = true;
+            }
+            assert!(prop_bool(root, UIA_HasKeyboardFocusPropertyId.0));
+
+            // Window not focused + no button focus -> root NOT focused.
+            lock_snapshot(&(*root).shared).window_focused = false;
+            assert!(!prop_bool(root, UIA_HasKeyboardFocusPropertyId.0));
+
+            // Offscreen property reflects node snapshot; root is never offscreen.
+            assert!(!prop_bool(root, UIA_IsOffscreenPropertyId.0));
+            assert!(!prop_bool(btn, UIA_IsOffscreenPropertyId.0));
+            lock_snapshot(&(*root).shared).nodes[1].offscreen = true;
+            assert!(prop_bool(btn, UIA_IsOffscreenPropertyId.0));
+
+            assert_eq!(simple_release(simple_ptr(btn)), 0);
+            assert_eq!(simple_release(simple_ptr(root)), 0);
         }
     }
 

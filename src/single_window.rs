@@ -83,11 +83,12 @@ pub fn decode_paths(bytes: &[u8]) -> Option<Vec<PathBuf>> {
 
 /// Forward paths to an already running NeoLinks window. Returns true only when
 /// that window explicitly acknowledged receipt; otherwise caller starts normally.
+/// An empty `paths` slice requests pure focus of the existing window.
 pub unsafe fn forward_to_running(paths: &[PathBuf]) -> bool {
     let Ok(existing) = FindWindowW(w!("NeoLinks.Viewer"), PCWSTR::null()) else {
         return false;
     };
-    if existing == HWND::default() || paths.is_empty() {
+    if existing == HWND::default() {
         return false;
     }
     let mut payload = encode_paths(paths);
