@@ -3,6 +3,7 @@ use std::{env, process::Command};
 fn main() {
     for file in [
         "resources.py",
+        "Cargo.toml",
         "tools/batches.py",
         "assets/neolinks-icon.png",
         "assets/neolinks-wordmark.png",
