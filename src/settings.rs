@@ -108,6 +108,47 @@ fn parse_preference(raw: &str) -> ThemePreference {
     }
 }
 
+fn serialize_order(order: crate::collection::Order) -> String {
+    use crate::collection::Field::*;
+    let field = match order.field {
+        Name => "name",
+        Taken => "taken",
+        Modified => "modified",
+        Size => "size",
+    };
+    format!("{field},{}", u8::from(order.descending))
+}
+
+fn parse_order(raw: &str) -> Option<crate::collection::Order> {
+    use crate::collection::{Field, Order};
+    let (field, descending) = raw.trim().split_once(',')?;
+    let field = match field {
+        "name" => Field::Name,
+        "taken" => Field::Taken,
+        "modified" => Field::Modified,
+        "size" => Field::Size,
+        _ => return None,
+    };
+    let descending = match descending {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    Some(Order { field, descending })
+}
+
+pub fn load_order() -> Option<crate::collection::Order> {
+    let path = preference_dir()?.join("sort.txt");
+    parse_order(&fs::read_to_string(path).ok()?)
+}
+
+pub fn save_order(order: crate::collection::Order) {
+    write_preference(
+        preference_dir().map(|dir| dir.join("sort.txt")),
+        serialize_order(order).as_bytes(),
+    );
+}
+
 /// Windows "app mode" dark flag (Settings → Personalization → Colors).
 /// Missing or unreadable values fall back to the light theme.
 pub fn system_dark() -> bool {
@@ -602,5 +643,19 @@ mod tests {
         // Title bar overlapping the screen bottom edge is not useful.
         assert!(!memory(100, 1030, 900, 600).usable_on(&[primary]));
         assert!(!memory(100, 100, 900, 600).usable_on(&[]));
+    }
+
+    #[test]
+    fn sort_order_preference_roundtrips_and_rejects_unknown() {
+        use crate::collection::{Field, Order};
+        for field in [Field::Name, Field::Taken, Field::Modified, Field::Size] {
+            for descending in [false, true] {
+                let order = Order { field, descending };
+                assert_eq!(parse_order(&serialize_order(order)), Some(order));
+            }
+        }
+        assert_eq!(parse_order("unknown,1"), None);
+        assert_eq!(parse_order("size,maybe"), None);
+        assert_eq!(parse_order(""), None);
     }
 }

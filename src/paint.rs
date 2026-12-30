@@ -354,7 +354,9 @@ fn action_icon(action: Action, full: bool, dark: bool) -> Option<usize> {
         | Action::CopyName
         | Action::CopyPath
         | Action::RevealFile
-        | Action::Slideshow => None,
+        | Action::Slideshow
+        | Action::Delete
+        | Action::Rename => None,
         Action::Back => Some(I_CHEVRON_LEFT),
         Action::Forward => Some(I_CHEVRON_RIGHT),
     }

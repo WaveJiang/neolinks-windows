@@ -432,11 +432,13 @@ pub enum Action {
     Back,
     Forward,
     Slideshow,
+    Delete,
+    Rename,
 }
 use Action::*;
 
 impl Action {
-    pub const COUNT: usize = Slideshow as usize + 1;
+    pub const COUNT: usize = Rename as usize + 1;
     pub fn index(self) -> usize {
         self as usize
     }
@@ -469,6 +471,8 @@ impl Action {
             Back => (HISTORY_BACK, "Alt+←"),
             Forward => (HISTORY_FORWARD, "Alt+→"),
             Slideshow => (SLIDESHOW, "F5"),
+            Delete => (DELETE_PHOTO, "Del"),
+            Rename => (RENAME_PHOTO, "F2"),
         };
         (name[lang], key)
     }

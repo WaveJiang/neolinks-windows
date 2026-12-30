@@ -9,7 +9,7 @@ use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{channel, Receiver, Sender},
-        Arc,
+        Arc, Mutex,
     },
     thread,
 };
@@ -44,18 +44,31 @@ pub struct Order {
 pub enum Change {
     Open(Vec<PathBuf>, Option<Order>),
     Reorder(Vec<PathBuf>, Order),
+    Refresh(Vec<PathBuf>, Order),
     Empty,
 }
 
 enum Job {
     Open(Vec<PathBuf>),
     Sort(Vec<PathBuf>, Order),
+    Refresh {
+        dir: PathBuf,
+        keep: Option<PathBuf>,
+        order: Order,
+    },
 }
 
 pub struct Library {
     latest: Arc<AtomicU64>,
     jobs: Sender<(u64, Job)>,
     results: Receiver<(u64, Change)>,
+    preferred: Arc<Mutex<Order>>,
+}
+
+pub fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.len(), meta.last_write_time()))
 }
 
 impl Library {
@@ -64,6 +77,8 @@ impl Library {
         let (replies, results) = channel();
         let latest = Arc::new(AtomicU64::new(0));
         let epoch = latest.clone();
+        let preferred = Arc::new(Mutex::new(Order::default()));
+        let preferred_worker = preferred.clone();
         let handle = hwnd.0 as usize;
         thread::spawn(move || {
             while let Ok((id, job)) = requests.recv() {
@@ -80,10 +95,21 @@ impl Library {
                     }
                 };
                 match job {
-                    Job::Open(paths) => collect(paths, current, send),
+                    Job::Open(paths) => {
+                        let natural = preferred_worker
+                            .lock()
+                            .map(|order| *order)
+                            .unwrap_or_default();
+                        collect(paths, natural, current, send)
+                    }
                     Job::Sort(paths, order) => {
                         if let Some(files) = sorted(paths, order, current) {
                             send(Change::Reorder(files, order));
+                        }
+                    }
+                    Job::Refresh { dir, keep, order } => {
+                        if let Some(files) = refreshed(&dir, keep.as_deref(), order, current) {
+                            send(Change::Refresh(files, order));
                         }
                     }
                 }
@@ -93,6 +119,7 @@ impl Library {
             latest,
             jobs,
             results,
+            preferred,
         }
     }
 
@@ -108,18 +135,32 @@ impl Library {
     pub fn sort(&self, paths: Vec<PathBuf>, order: Order) {
         self.submit(Job::Sort(paths, order));
     }
+    pub fn set_preferred(&self, order: Order) {
+        if let Ok(mut pref) = self.preferred.lock() {
+            *pref = order;
+        }
+    }
+    /// Background rescan of `dir` that never disturbs current decode state on
+    /// arrival (`Change::Refresh`), unlike `Open` or `Reorder` from manual jobs.
+    pub fn refresh(&self, dir: PathBuf, keep: Option<PathBuf>, order: Order) {
+        self.submit(Job::Refresh { dir, keep, order });
+    }
     pub fn take(&self) -> Option<Change> {
         let (id, change) = self.results.try_recv().ok()?;
         (self.latest.load(Ordering::Acquire) == id).then_some(change)
     }
 }
 
-fn collect(paths: Vec<PathBuf>, current: impl Fn() -> bool, mut send: impl FnMut(Change)) {
+fn collect(
+    paths: Vec<PathBuf>,
+    natural: Order,
+    current: impl Fn() -> bool,
+    mut send: impl FnMut(Change),
+) {
     let paths: Vec<_> = paths
         .into_iter()
         .map(|p| std::path::absolute(&p).unwrap_or(p))
         .collect();
-    let natural = Order::default();
     if let [path] = paths.as_slice() {
         if !path.is_dir() {
             // Start decoding immediately, even for files with unusual extensions.
@@ -186,6 +227,22 @@ fn folder(path: &Path, current: impl Fn() -> bool) -> Option<Vec<PathBuf>> {
     Some(files)
 }
 
+fn refreshed(
+    dir: &Path,
+    keep: Option<&Path>,
+    order: Order,
+    current: impl Fn() -> bool,
+) -> Option<Vec<PathBuf>> {
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut files = folder(&dir, &current)?;
+    if let Some(keep) = keep.filter(|p| p.is_file()) {
+        if !files.iter().any(|p| p == keep) {
+            files.push(keep.to_path_buf());
+        }
+    }
+    sorted(files, order, current)
+}
+
 fn sorted(paths: Vec<PathBuf>, order: Order, current: impl Fn() -> bool) -> Option<Vec<PathBuf>> {
     let mut rows = Vec::with_capacity(paths.len());
     for path in paths {
@@ -240,9 +297,12 @@ mod tests {
             let mut result = Vec::new();
             collect(
                 input,
+                Order::default(),
                 || true,
                 |change| match change {
-                    Change::Open(v, _) | Change::Reorder(v, _) => result.push(v),
+                    Change::Open(v, _) | Change::Reorder(v, _) | Change::Refresh(v, _) => {
+                        result.push(v)
+                    }
                     Change::Empty => result.push(Vec::new()),
                 },
             );
@@ -273,6 +333,10 @@ mod tests {
         for p in [a, b, c, text] {
             fs::remove_file(p).unwrap();
         }
+        assert_eq!(
+            refreshed(&dir, None, Order::default(), || true).unwrap(),
+            Vec::<PathBuf>::new()
+        );
         assert_eq!(open(vec![sub.clone()]), [Vec::<PathBuf>::new()]);
         fs::remove_dir(sub).unwrap();
         fs::remove_dir(dir).unwrap();

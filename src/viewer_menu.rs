@@ -41,6 +41,7 @@ impl Menu {
         if m.image_ready() {
             menu.groups
                 .push(vec![CopyImage, CopyName, CopyPath, RevealFile]);
+            menu.groups.push(vec![Rename, Delete]);
             let mut view = vec![Actual, Fit, In, Out, Rotate];
             if m.live.clip.is_some() {
                 view.extend([Live, Mute]);

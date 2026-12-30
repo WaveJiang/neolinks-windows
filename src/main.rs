@@ -20,6 +20,7 @@ mod shell_integration;
 mod update;
 mod view;
 mod viewer_menu;
+mod watch;
 mod strings {
     include!(concat!(env!("OUT_DIR"), "/strings.rs"));
 }
@@ -168,6 +169,14 @@ impl Drop for GestureInfoGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshOutcome {
+    Unchanged,
+    Updated,
+    Restored,
+    CurrentMissing,
+}
+
 #[derive(Default)]
 struct Model {
     lang: usize,
@@ -196,6 +205,8 @@ struct Model {
     displayed_caption: Option<(PathBuf, usize, usize)>,
     staged_info: Option<info::Reply>,
     pixels: Option<Arc<photos::Pixels>>,
+    active_stamp: Option<(u64, u64)>,
+    watch_dir: Option<PathBuf>,
     image_serial: u64,
     gif: gif::Player,
     live: playback::Player,
@@ -231,6 +242,44 @@ impl Model {
             redraw(hwnd);
         }
     }
+    fn apply_refresh_list(&mut self, files: Vec<PathBuf>) -> RefreshOutcome {
+        if files == self.files {
+            return RefreshOutcome::Unchanged;
+        }
+        if self.files.is_empty() || self.files.get(self.index).is_none() {
+            if files.is_empty() {
+                return RefreshOutcome::Unchanged;
+            }
+            self.files = files;
+            self.index = 0;
+            self.film.cancel_press();
+            self.follow_film(filmstrip::Follow::Center);
+            self.remember_caption();
+            return RefreshOutcome::Restored;
+        }
+        if let Some(active) = self.files.get(self.index).cloned() {
+            let found = files.iter().position(|p| *p == active).or_else(|| {
+                files.iter().position(|p| {
+                    p.as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&active.as_os_str().to_string_lossy())
+                })
+            });
+            if let Some(idx) = found {
+                self.files = files;
+                self.index = idx;
+                self.film.cancel_press();
+                self.follow_film(filmstrip::Follow::Center);
+                if !self.loading {
+                    self.remember_caption();
+                }
+                return RefreshOutcome::Updated;
+            }
+        }
+        self.files = files;
+        RefreshOutcome::CurrentMissing
+    }
+
     fn reorder(&mut self, files: Vec<PathBuf>, order: collection::Order) -> bool {
         let Some(active) = self.files.get(self.index) else {
             return false;
@@ -735,6 +784,7 @@ struct App {
     photos: Photos,
     library: collection::Library,
     info: info::InfoReader,
+    watcher: watch::DirectoryWatcher,
 }
 
 unsafe fn redraw(hwnd: HWND) {
@@ -998,6 +1048,8 @@ impl App {
         if self.m.files.len() < 2 || self.m.requested_order.or(self.m.order) == Some(order) {
             return;
         }
+        self.library.set_preferred(order);
+        settings::save_order(order);
         self.m.requested_order = Some(order);
         self.library.sort(self.m.files.clone(), order);
         SetTimer(Some(self.hwnd), SORT_SLOW, 1200, None);
@@ -1037,16 +1089,237 @@ impl App {
                     self.prefetch_neighbors();
                 }
             }
+            collection::Change::Refresh(files, order) => {
+                self.handle_refresh(files, order);
+                return;
+            }
             collection::Change::Empty => {
-                if self.m.slideshow {
-                    self.m.slideshow = false;
-                    let _ = KillTimer(Some(self.hwnd), SLIDESHOW);
-                }
+                self.stop_slideshow();
                 self.m.file_notice = Some(strings::NO_IMAGES[self.m.lang]);
                 SetTimer(Some(self.hwnd), FILE_NOTICE, 2400, None);
             }
         }
+        self.sync_watch();
         redraw(self.hwnd);
+    }
+
+    unsafe fn stop_slideshow(&mut self) {
+        self.m.slideshow = false;
+        let _ = KillTimer(Some(self.hwnd), SLIDESHOW);
+    }
+
+    fn watched_dir(&self) -> Option<PathBuf> {
+        self.m
+            .files
+            .get(self.m.index)
+            .and_then(|path| path.parent())
+            .map(|dir| dir.to_path_buf())
+            .or_else(|| self.m.watch_dir.clone())
+    }
+
+    fn sync_watch(&mut self) {
+        if let Some(dir) = self
+            .m
+            .files
+            .get(self.m.index)
+            .and_then(|path| path.parent())
+            .map(|dir| dir.to_path_buf())
+        {
+            self.m.watch_dir = Some(dir);
+        }
+        self.watcher.watch(self.watched_dir());
+    }
+
+    unsafe fn refresh_current_directory(&mut self) {
+        if self.m.requested_order.is_some() {
+            return;
+        }
+        let Some(dir) = self
+            .m
+            .files
+            .get(self.m.index)
+            .and_then(|path| path.parent())
+            .map(|dir| dir.to_path_buf())
+            .or_else(|| self.m.watch_dir.clone())
+        else {
+            return;
+        };
+        self.library.refresh(
+            dir,
+            self.m.files.get(self.m.index).cloned(),
+            self.m.order.unwrap_or_default(),
+        );
+    }
+
+    unsafe fn handle_refresh(&mut self, files: Vec<PathBuf>, order: collection::Order) {
+        if self.m.requested_order.is_some() {
+            return;
+        }
+        self.m.order = Some(order);
+        let outcome = self.m.apply_refresh_list(files);
+        if self.m.files.len() < 2 && self.m.slideshow {
+            self.stop_slideshow();
+        }
+        match outcome {
+            RefreshOutcome::Unchanged | RefreshOutcome::Updated => {
+                let modified = self
+                    .m
+                    .files
+                    .get(self.m.index)
+                    .and_then(|p| collection::file_stamp(p))
+                    .is_some_and(|stamp| Some(stamp) != self.m.active_stamp);
+                if outcome == RefreshOutcome::Updated {
+                    self.m.refresh_film();
+                    if !self.m.loading {
+                        self.m.update_title(self.hwnd);
+                    }
+                    self.prefetch_neighbors();
+                }
+                if modified && self.m.image_ready() && !self.m.live.active() {
+                    self.load(filmstrip::Follow::Ensure);
+                } else {
+                    redraw(self.hwnd);
+                }
+            }
+            RefreshOutcome::Restored => {
+                self.m.index = 0;
+                self.load(filmstrip::Follow::Center);
+                self.m.refresh_film();
+            }
+            RefreshOutcome::CurrentMissing => {
+                if self.m.files.is_empty() {
+                    self.clear_to_empty(strings::DIRECTORY_EMPTY[self.m.lang]);
+                } else {
+                    self.m.index = self.m.index.min(self.m.files.len() - 1);
+                    self.load(filmstrip::Follow::Center);
+                    self.m.file_notice = Some(strings::CURRENT_FILE_GONE[self.m.lang]);
+                    SetTimer(Some(self.hwnd), FILE_NOTICE, 3200, None);
+                    self.m.refresh_film();
+                    redraw(self.hwnd);
+                }
+            }
+        }
+        self.sync_watch();
+    }
+
+    unsafe fn clear_to_empty(&mut self, notice: &'static str) {
+        {
+            let m = &mut self.m;
+            m.generation += 1;
+            m.slideshow = false;
+            let _ = KillTimer(Some(self.hwnd), SLIDESHOW);
+            let _ = KillTimer(Some(self.hwnd), SLOW);
+            let _ = KillTimer(Some(self.hwnd), HOLD);
+            let _ = KillTimer(Some(self.hwnd), LIVE_BADGE);
+            m.live.stop();
+            m.live.clear_clip();
+            m.gif.stop(self.hwnd);
+            m.pixels = None;
+            m.shown = None;
+            m.active_stamp = None;
+            m.staged_info = None;
+            m.loading = false;
+            m.slow = false;
+            m.error = false;
+            m.index = 0;
+            m.displayed_caption = None;
+            m.file_notice = Some(notice);
+            SetTimer(Some(self.hwnd), FILE_NOTICE, 3200, None);
+            m.trackpad.reset();
+            m.zoom_motion.cancel();
+            m.view = View::default();
+            m.chrome_mode = ChromeMode::Visible;
+            m.show_chrome(self.hwnd);
+        }
+        if self.m.info.is_open() {
+            self.close_info();
+        }
+        let m = &mut self.m;
+        m.resize(self.hwnd);
+        m.refresh_film();
+        m.update_title(self.hwnd);
+        self.sync_watch();
+        redraw(self.hwnd);
+    }
+
+    unsafe fn delete_current(&mut self) {
+        if !self.m.image_ready() {
+            return;
+        }
+        let path = self.m.files[self.m.index].clone();
+        match file_actions::recycle(self.hwnd, self.m.lang, &path) {
+            file_actions::DeleteOutcome::Cancelled => {}
+            file_actions::DeleteOutcome::Failed => {
+                self.m.file_notice = Some(strings::DELETE_FAILED[self.m.lang]);
+                SetTimer(Some(self.hwnd), FILE_NOTICE, 2600, None);
+                redraw(self.hwnd);
+            }
+            file_actions::DeleteOutcome::Deleted => {
+                self.m.history_back.retain(|p| *p != path);
+                self.m.history_forward.retain(|p| *p != path);
+                let old_index = self.m.index;
+                self.m.files.retain(|p| *p != path);
+                self.m.film.cancel_press();
+                if self.m.files.is_empty() {
+                    self.clear_to_empty(strings::DELETE_DONE[self.m.lang]);
+                    return;
+                }
+                self.m.index = old_index.min(self.m.files.len() - 1);
+                self.load(filmstrip::Follow::Center);
+                self.m.file_notice = Some(strings::DELETE_DONE[self.m.lang]);
+                SetTimer(Some(self.hwnd), FILE_NOTICE, 1800, None);
+                self.m.refresh_film();
+                self.refresh_current_directory();
+                redraw(self.hwnd);
+            }
+        }
+    }
+
+    unsafe fn rename_current(&mut self) {
+        if !self.m.image_ready() {
+            return;
+        }
+        let old = self.m.files[self.m.index].clone();
+        match file_actions::rename_image(self.hwnd, self.m.lang, &old) {
+            None | Some(Ok(None)) => {}
+            Some(Err(err)) => {
+                self.m.file_notice = Some(err.message(self.m.lang));
+                SetTimer(Some(self.hwnd), FILE_NOTICE, 2600, None);
+                redraw(self.hwnd);
+            }
+            Some(Ok(Some(target))) => {
+                for entry in &mut self.m.files {
+                    if *entry == old {
+                        *entry = target.clone();
+                    }
+                }
+                for stack in [&mut self.m.history_back, &mut self.m.history_forward] {
+                    for entry in stack.iter_mut() {
+                        if *entry == old {
+                            *entry = target.clone();
+                        }
+                    }
+                }
+                self.m.active_stamp = collection::file_stamp(&target);
+                if !self.m.loading {
+                    self.m.remember_caption();
+                }
+                self.m.film.cancel_press();
+                if self.m.info.is_open() {
+                    self.m.info.begin_refresh(self.m.generation, &target);
+                    let _ = self.info.send(info::Request {
+                        id: self.m.generation,
+                        path: target.clone(),
+                    });
+                }
+                self.m.update_title(self.hwnd);
+                self.m.refresh_film();
+                self.m.file_notice = Some(strings::RENAME_DONE[self.m.lang]);
+                SetTimer(Some(self.hwnd), FILE_NOTICE, 2000, None);
+                self.refresh_current_directory();
+                redraw(self.hwnd);
+            }
+        }
     }
     unsafe fn load(&mut self, follow: filmstrip::Follow) {
         let m = &mut self.m;
@@ -1103,6 +1376,7 @@ impl App {
         }
         redraw(self.hwnd);
         self.m.follow_film(follow);
+        self.sync_watch();
     }
 
     unsafe fn toggle_info(&mut self) {
@@ -1206,6 +1480,11 @@ impl App {
         m.error = pixels.is_none();
         m.shown = pixels.as_ref().map(|_| m.generation);
         m.pixels = pixels;
+        m.active_stamp = if m.pixels.is_some() {
+            m.files.get(m.index).and_then(|p| collection::file_stamp(p))
+        } else {
+            None
+        };
         m.image_serial += 1;
         if let (Some(path), Some(p)) = (m.files.get(m.index), &m.pixels) {
             m.gif.start(self.hwnd, path, p);
@@ -1306,6 +1585,14 @@ impl App {
         }
         if action == Slideshow {
             self.toggle_slideshow();
+            return;
+        }
+        if matches!(action, Delete | Rename) {
+            if action == Delete {
+                self.delete_current();
+            } else {
+                self.rename_current();
+            }
             return;
         }
         let m = &mut self.m;
@@ -1431,6 +1718,8 @@ impl App {
             VK_G => Film,
             VK_S if self.m.files.len() > 1 => Sort,
             VK_I => Info,
+            VK_DELETE => Delete,
+            VK_F2 => Rename,
             VK_ESCAPE if self.m.slideshow => Slideshow,
             VK_ESCAPE if self.m.info.is_open() => Info,
             VK_F5 => Slideshow,
@@ -1584,6 +1873,7 @@ impl App {
                     self.apply_collection(change);
                 }
             }
+            watch::CHANGED => self.refresh_current_directory(),
             photos::READY => match self.photos.replies.try_recv() {
                 Ok(Reply::Live(id, clip, video)) if id == m.generation && m.image_ready() => {
                     m.live.clip = Some(clip);
@@ -2602,7 +2892,11 @@ unsafe fn run() -> Result<()> {
         photos,
         library: collection::Library::new(hwnd),
         info,
+        watcher: watch::DirectoryWatcher::new(hwnd),
     });
+    if let Some(order) = settings::load_order() {
+        app.borrow().library.set_preferred(order);
+    }
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, &app as *const _ as isize);
     DragAcceptFiles(hwnd, true);
     app.borrow()
@@ -2724,6 +3018,50 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn directory_refresh_preserves_active_photo_and_tracks_removals() {
+        let mut m = Model {
+            files: vec!["a.jpg".into(), "b.jpg".into(), "c.jpg".into()],
+            index: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            m.apply_refresh_list(m.files.clone()),
+            RefreshOutcome::Unchanged
+        );
+        // Insert and reorder around current "b.jpg": position moves, pixels stay.
+        assert_eq!(
+            m.apply_refresh_list(vec![
+                "0.jpg".into(),
+                "b.jpg".into(),
+                "c.jpg".into(),
+                "d.jpg".into()
+            ]),
+            RefreshOutcome::Updated
+        );
+        assert_eq!(m.index, 1);
+        assert_eq!(m.files.len(), 4);
+        // Current file deleted externally: caller picks neighbor.
+        assert_eq!(
+            m.apply_refresh_list(vec!["0.jpg".into(), "c.jpg".into(), "d.jpg".into()]),
+            RefreshOutcome::CurrentMissing
+        );
+        assert_eq!(m.files.len(), 3);
+        // Whole folder becomes empty then a new photo appears.
+        assert_eq!(
+            m.apply_refresh_list(Vec::new()),
+            RefreshOutcome::CurrentMissing
+        );
+        m.files.clear();
+        assert_eq!(
+            m.apply_refresh_list(vec!["fresh.jpg".into()]),
+            RefreshOutcome::Restored
+        );
+        assert_eq!(m.index, 0);
+        assert_eq!(m.files, vec![PathBuf::from("fresh.jpg")]);
+    }
+
+    #[test]
     fn empty_welcome_has_no_promo_hit_area() {
         let mut m = Model::default();
         for dpi in [1., 1.25, 1.5, 2.] {
@@ -2821,6 +3159,7 @@ mod tests {
             photos::thumbnails::READY,
             info::READY,
             mip::MIP_READY,
+            watch::CHANGED,
             PICK,
             TOGGLE,
         ] {
