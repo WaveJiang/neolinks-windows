@@ -29,9 +29,11 @@ pwsh -NoProfile -File .\tools\update-key.ps1 -Action Backup -BackupFile 'E:\offl
 
 在更换电脑后，先检出相同的公开公钥，再使用该加密备份执行 `-Action Restore -BackupFile <备份文件>`，脚本会校验公钥并拒绝覆盖现有私钥。不要上传备份文件或口令。普通贡献者无需持有发布密钥即可构建和测试。
 
-## 自动构建与签名申请准备
+## 手动构建验证与本机打包
 
-[Windows build and verification](https://github.com/WaveJiang/neolinks-windows/actions/workflows/windows-build.yml) 通过 GitHub 标准 Windows x64 runner 从固定源代码构建和测试，短期保存未签名的测试产物及 SHA-256。仅允许读取公开 Windows 源码，不向 Releases 发布，也不接触任何签名密钥。若 SignPath Foundation 后续批准申请，再配置官方可信构建连接、签名策略与人工批准，不应提前声称已获得该服务的签名。
+[Windows manual build and verification](https://github.com/WaveJiang/neolinks-windows/actions/workflows/windows-build.yml) 仅在维护者手动触发时，从公开源码构建、测试并短期保存未签名的测试产物。日常提交不触发 GitHub 构建，不向 Releases 发布，不接触签名密钥。
+
+实际发布包在维护者的 Windows 开发电脑完成：先 `pwsh -NoProfile -File .\build.ps1`，再 `pwsh -NoProfile -File .\build-installer.ps1 -MakeNSIS <已验证的 makensis.exe 路径>`。打包同时生成安装程序、便携 ZIP 及对应 SHA-256 文件；两种产物使用同一份经过测试的 EXE。避免依赖 CI 临时从第三方站点下载打包器，证书申请目前暂停。
 
 ## 发布顺序（每次实际发版须得到维护者批准）
 
@@ -45,6 +47,6 @@ pwsh -NoProfile -File .\tools\update-key.ps1 -Action Manifest -Installer '<已�
 ```
 
 5. 检查 `outputs/windows-x64.txt` 中的版本、长度、SHA-256、签名政策；将其复制至 `docs/windows-x64.txt`，连同官网最新下载链接提交并推送，然后等待 Pages 构建。
-6. 在旧版客户端手动检查更新并确认新版本信息，验证真实下载和校验后取消，最后在测试环境完成安装；不对真实用户进行静默安装。已经使用可信签名的客户端拒绝降级到未签名预览版。
+6. 在旧版客户端自动或手动检查更新并确认新版本信息，验证真实下载和校验后取消，最后在测试环境完成安装；不对真实用户进行静默安装。已经使用可信签名的客户端拒绝降级到未签名预览版。
 
 客户端下载地址固定为 GitHub 项目的 Releases 路径，不接受清单提供的任意 URL；仅接受规定的 GitHub HTTPS 资源跳转。自动测试中的公开网络用例默认忽略，发版维护者可在配置好工具链后用 `cargo test --locked update:: -- --ignored` 进行真实只读下载验证，不会运行安装器。更换更新公钥属于独立迁移项目，不能直接覆盖旧公钥。
