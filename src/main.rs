@@ -2958,6 +2958,7 @@ unsafe fn run() -> Result<()> {
         },
     );
     app.borrow_mut().m.resize(hwnd);
+    update::clean_staging_on_startup();
     update::check_automatically(hwnd, &app);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {

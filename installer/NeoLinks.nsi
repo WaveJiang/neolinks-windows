@@ -3,6 +3,8 @@ RequestExecutionLevel user
 SetCompressor /SOLID zlib
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "LogicLib.nsh"
+!include "WinMessages.nsh"
 
 !define APP "NeoLinks"
 !define HOME "$LOCALAPPDATA\Programs\NeoLinks Windows"
@@ -44,11 +46,48 @@ LangString CloseApp ${LANG_SIMPCHINESE} "请先关闭 NeoLinks，然后重试。
 LangString InUse ${LANG_ENGLISH} "The installation folder already contains files from another installation. Check the folder before continuing."
 LangString InUse ${LANG_SIMPCHINESE} "安装目录已有其他文件，请先检查该目录。"
 
+; Ask any running viewer window to close and give it a moment to exit cleanly.
+; Never force-kill user processes. Used by both setup and uninstaller.
+!macro CLOSE_RUNNING_APP FUNC_NAME
+Function ${FUNC_NAME}
+  StrCpy $1 0
+  loop:
+  FindWindow $0 "NeoLinks.Viewer"
+  StrCmp $0 "" done
+  ${If} $1 < 6
+    System::Call 'user32::PostMessageW(p r0, i ${WM_CLOSE}, p 0, p 0)i.r2'
+    Sleep 500
+    IntOp $1 $1 + 1
+    Goto loop
+  ${EndIf}
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(CloseApp)" /SD IDCANCEL IDRETRY retry IDCANCEL abort
+  retry:
+  StrCpy $1 0
+  Goto loop
+  abort:
+  Abort
+  done:
+FunctionEnd
+!macroend
+!insertmacro CLOSE_RUNNING_APP CloseRunningApp
+!insertmacro CLOSE_RUNNING_APP un.CloseRunningApp
+
+!macro REGISTER_EXTENSION EXT
+  WriteRegStr HKCU "Software\Classes\Applications\NeoLinks.exe\SupportedTypes" "${EXT}" ""
+  WriteRegStr HKCU "Software\Classes\Applications\NeoLinks.exe\Capabilities\FileAssociations" "${EXT}" "NeoLinks.Image"
+!macroend
+
+; Matches shell_integration.rs (HKCU only; never touches UserChoice or FileExts).
+!macro NOTIFY_ASSOC_CHANGED
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+!macroend
+
 Function .onInit
   ${IfNot} ${RunningX64}
     MessageBox MB_OK|MB_ICONSTOP "$(WrongArch)" /SD IDOK
     Abort
   ${EndIf}
+  Call CloseRunningApp
   SetRegView 64
   SetShellVarContext current
   StrCpy $INSTDIR "${HOME}"
@@ -68,6 +107,7 @@ Function .onInit
 FunctionEnd
 
 Function un.onInit
+  Call un.CloseRunningApp
   SetRegView 64
   SetShellVarContext current
   StrCmp $INSTDIR "${HOME}" +2
@@ -97,6 +137,46 @@ Section "NeoLinks"
   WriteRegStr HKCU "${REGKEY}" "QuietUninstallString" '"$INSTDIR\Uninstall-NeoLinks.exe" /S'
   WriteRegDWORD HKCU "${REGKEY}" "NoModify" 1
   WriteRegDWORD HKCU "${REGKEY}" "NoRepair" 1
+  ; Per-user Open with / RegisteredApplications entries (same as in-app switch).
+  WriteRegStr HKCU "Software\Classes\Applications\NeoLinks.exe" "FriendlyAppName" "NeoLinks"
+  WriteRegStr HKCU "Software\Classes\Applications\NeoLinks.exe\shell\open" "FriendlyAppName" "NeoLinks"
+  WriteRegStr HKCU "Software\Classes\Applications\NeoLinks.exe\shell\open\command" "" '"$INSTDIR\NeoLinks.exe" "%1"'
+  WriteRegStr HKCU "Software\Classes\Applications\NeoLinks.exe\DefaultIcon" "" "$INSTDIR\NeoLinks.exe,0"
+  WriteRegStr HKCU "Software\Classes\Applications\NeoLinks.exe\Capabilities" "ApplicationName" "NeoLinks"
+  WriteRegStr HKCU "Software\Classes\Applications\NeoLinks.exe\Capabilities" "ApplicationDescription" "NeoLinks Windows photo viewer"
+  WriteRegStr HKCU "Software\Classes\Applications\NeoLinks.exe\Capabilities" "ApplicationIcon" "$INSTDIR\NeoLinks.exe,0"
+  WriteRegStr HKCU "Software\Classes\NeoLinks.Image" "" "NeoLinks image"
+  WriteRegStr HKCU "Software\Classes\NeoLinks.Image" "FriendlyTypeName" "NeoLinks image"
+  WriteRegStr HKCU "Software\Classes\NeoLinks.Image\DefaultIcon" "" "$INSTDIR\NeoLinks.exe,0"
+  WriteRegStr HKCU "Software\Classes\NeoLinks.Image\shell\open\command" "" '"$INSTDIR\NeoLinks.exe" "%1"'
+  WriteRegStr HKCU "Software\RegisteredApplications" "NeoLinks" "Software\Classes\Applications\NeoLinks.exe\Capabilities"
+  !insertmacro REGISTER_EXTENSION .jpg
+  !insertmacro REGISTER_EXTENSION .jpeg
+  !insertmacro REGISTER_EXTENSION .jfif
+  !insertmacro REGISTER_EXTENSION .png
+  !insertmacro REGISTER_EXTENSION .bmp
+  !insertmacro REGISTER_EXTENSION .gif
+  !insertmacro REGISTER_EXTENSION .tiff
+  !insertmacro REGISTER_EXTENSION .tif
+  !insertmacro REGISTER_EXTENSION .ico
+  !insertmacro REGISTER_EXTENSION .webp
+  !insertmacro REGISTER_EXTENSION .heic
+  !insertmacro REGISTER_EXTENSION .heif
+  !insertmacro REGISTER_EXTENSION .avif
+  !insertmacro REGISTER_EXTENSION .dng
+  !insertmacro REGISTER_EXTENSION .cr2
+  !insertmacro REGISTER_EXTENSION .cr3
+  !insertmacro REGISTER_EXTENSION .nef
+  !insertmacro REGISTER_EXTENSION .nrw
+  !insertmacro REGISTER_EXTENSION .arw
+  !insertmacro REGISTER_EXTENSION .orf
+  !insertmacro REGISTER_EXTENSION .rw2
+  !insertmacro REGISTER_EXTENSION .pef
+  !insertmacro REGISTER_EXTENSION .raf
+  !insertmacro REGISTER_EXTENSION .srw
+  !insertmacro REGISTER_EXTENSION .erf
+  !insertmacro REGISTER_EXTENSION .jxl
+  !insertmacro NOTIFY_ASSOC_CHANGED
 SectionEnd
 
 Section "Uninstall"
@@ -115,4 +195,9 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall-NeoLinks.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${REGKEY}"
+  ; Remove only our own Open With keys; default UserChoice is left untouched.
+  DeleteRegKey HKCU "Software\Classes\Applications\NeoLinks.exe"
+  DeleteRegKey HKCU "Software\Classes\NeoLinks.Image"
+  DeleteRegValue HKCU "Software\RegisteredApplications" "NeoLinks"
+  !insertmacro NOTIFY_ASSOC_CHANGED
 SectionEnd

@@ -33,7 +33,8 @@ const CAPABILITIES_RELATIVE: &str = r"Software\Classes\Applications\NeoLinks.exe
 
 pub const OPEN_WITH_EXTENSIONS: &[&str] = &[
     ".jpg", ".jpeg", ".jfif", ".png", ".bmp", ".gif", ".tiff", ".tif", ".ico", ".webp", ".heic",
-    ".heif", ".avif",
+    ".heif", ".avif", ".dng", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".orf", ".rw2", ".pef",
+    ".raf", ".srw", ".erf", ".jxl",
 ];
 
 struct RegKey(HKEY);
@@ -245,5 +246,28 @@ mod tests {
         }
         assert!(!OPEN_WITH_EXTENSIONS.contains(&".txt"));
         assert!(!OPEN_WITH_EXTENSIONS.contains(&".mp4"));
+    }
+
+    #[test]
+    fn nsis_installer_mirrors_open_with_registration_and_never_touches_user_choice() {
+        let nsi = include_str!("../installer/NeoLinks.nsi");
+        for ext in OPEN_WITH_EXTENSIONS {
+            assert!(
+                nsi.contains(&format!("!insertmacro REGISTER_EXTENSION {ext}")),
+                "installer missing Open With extension {ext}"
+            );
+        }
+        assert!(nsi.contains(r"Software\Classes\Applications\NeoLinks.exe\SupportedTypes"));
+        assert!(nsi
+            .contains(r"Software\Classes\Applications\NeoLinks.exe\Capabilities\FileAssociations"));
+        assert!(nsi.contains(r"Software\Classes\NeoLinks.Image"));
+        assert!(nsi.contains(r#"WriteRegStr HKCU "Software\RegisteredApplications" "NeoLinks" "Software\Classes\Applications\NeoLinks.exe\Capabilities""#));
+        assert!(nsi.contains(r#"DeleteRegKey HKCU "Software\Classes\Applications\NeoLinks.exe""#));
+        assert!(nsi.contains(r#"DeleteRegKey HKCU "Software\Classes\NeoLinks.Image""#));
+        assert!(nsi.contains(r#"DeleteRegValue HKCU "Software\RegisteredApplications" "NeoLinks""#));
+        assert!(nsi.contains("FindWindow") && nsi.contains("NeoLinks.Viewer"));
+        assert!(nsi.contains("WM_CLOSE"));
+        assert!(nsi.contains("SHChangeNotify"));
+        assert!(!nsi.contains(r"FileExts\") && !nsi.contains(r"\UserChoice"));
     }
 }

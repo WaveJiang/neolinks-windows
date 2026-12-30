@@ -11,7 +11,7 @@ use std::{
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use verify::Release;
 use windows::{
@@ -27,6 +27,7 @@ pub(super) const READY: u32 = WM_APP + 20;
 pub(super) const TIMER: usize = 14;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const AUTO_CHECK_INTERVAL: u64 = 3600;
+const STAGING_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 fn now_seconds() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -239,6 +240,62 @@ pub(super) unsafe fn check_automatically(hwnd: HWND, cell: &RefCell<App>) {
         start(hwnd, cell, UPDATE_CHECKING, false, check_release);
     }
 }
+/// Staging folders created by `Setup::stage` have the exact `<pid>-<nanos>` shape.
+fn is_staging_dir_name(name: &str) -> bool {
+    let Some((pid, nanos)) = name.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !nanos.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && nanos.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn staging_expired(modified: SystemTime, now: SystemTime, max_age: Duration) -> bool {
+    now.duration_since(modified).is_ok_and(|age| age >= max_age)
+}
+
+/// Best-effort removal of abandoned staging folders from interrupted updates.
+/// Locked files (an installer still running from its folder) fail harmlessly.
+fn prune_staging(base: &Path, now: SystemTime, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(base) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_staging_dir_name(&name)
+            || !entry
+                .file_type()
+                .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+        {
+            continue;
+        }
+        let expired = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| staging_expired(t, now, max_age));
+        if expired && fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub(super) fn clean_staging_on_startup() {
+    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("update-clean".into())
+        .spawn(move || {
+            let updates = base.join("NeoLinks/WindowsViewer/Updates");
+            prune_staging(&updates, SystemTime::now(), STAGING_MAX_AGE);
+        });
+}
+
 fn show_result(interactive: bool, reply: &Result<Reply, Failure>) -> bool {
     interactive || matches!(reply, Ok(Reply::Offer(_) | Reply::Downloaded(_)))
 }
@@ -375,6 +432,36 @@ mod tests {
             Err(Failure::Invalid)
         ));
         assert!(!base.exists());
+    }
+
+    #[test]
+    fn staging_prune_only_removes_expired_update_folders() {
+        assert!(is_staging_dir_name("1234-1770000000000000000"));
+        assert!(!is_staging_dir_name("keep-me"));
+        assert!(!is_staging_dir_name("1234-"));
+        assert!(!is_staging_dir_name("a-123"));
+        assert!(!is_staging_dir_name("1234-5-extra"));
+        assert!(!staging_expired(
+            SystemTime::now(),
+            SystemTime::now(),
+            Duration::from_secs(60)
+        ));
+
+        let base = std::env::temp_dir().join(format!("neolinks-prune-{}", std::process::id()));
+        fs::create_dir_all(base.join("111-222")).unwrap();
+        fs::write(base.join("111-222").join("old-setup.exe"), b"stale").unwrap();
+        fs::create_dir_all(base.join("do-not-touch")).unwrap();
+        fs::write(base.join("333-444.exe"), b"file not dir").unwrap();
+        assert_eq!(
+            prune_staging(&base, SystemTime::now(), Duration::from_secs(3600)),
+            0
+        );
+        assert!(base.join("111-222").exists());
+        assert_eq!(prune_staging(&base, SystemTime::now(), Duration::ZERO), 1);
+        assert!(!base.join("111-222").exists());
+        assert!(base.join("do-not-touch").exists());
+        assert!(base.join("333-444.exe").exists());
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
