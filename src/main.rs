@@ -60,7 +60,6 @@ const TOGGLE: u32 = WM_APP + 3;
 const APP_MENU: u32 = WM_APP + 14;
 const PHOTO_MENU: u32 = WM_APP + 15;
 const SORT_MENU: u32 = WM_APP + 17;
-const OPEN_ANDROID: u32 = WM_APP + 19;
 const TIP: usize = 1;
 const SLOW: usize = 2;
 const HOLD: usize = 3;
@@ -73,8 +72,7 @@ const INFO_SLOW: usize = 10;
 const FILE_NOTICE: usize = 11;
 const SORT_SLOW: usize = 12;
 const INFO_REFRESH_DELAY: u32 = 1200;
-const HIDE_DELAY: u32 = 2000;
-const LEAVE_HIDE_DELAY: u32 = 450;
+const HIDE_DELAY: u32 = 3000;
 const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
 const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
@@ -135,6 +133,7 @@ struct Model {
     view_left: f32,
     content_left: f32,
     view: View,
+    zoom_motion: ZoomMotion,
     theme: Theme,
     theme_pref: settings::ThemePreference,
     system_dark: bool,
@@ -160,6 +159,7 @@ struct Model {
     updates: update::Updater,
     mouse: Point,
     photo: PhotoGesture,
+    edge_press: Option<Action>,
     hold_armed: bool,
     pressed: Option<Action>,
     press: [PressFeedback; Action::COUNT],
@@ -236,14 +236,15 @@ impl Model {
         self.press.iter().any(|p| p.active())
     }
     fn animations_active(&self) -> bool {
-        self.press_active()
+        self.zoom_motion.active()
+            || self.press_active()
             || self.film.is_animating()
             || self.info.is_animating()
             || self.info.loading
     }
     unsafe fn sync_anim_timer(&self, hwnd: HWND) {
         if self.animations_active() {
-            SetTimer(Some(hwnd), ANIM, 16, None);
+            SetTimer(Some(hwnd), ANIM, if self.zoom_motion.active() { 10 } else { 16 }, None);
         } else {
             let _ = KillTimer(Some(hwnd), ANIM);
         }
@@ -255,7 +256,7 @@ impl Model {
         self.press[action.index()].release(now);
     }
     fn step_animations(&mut self, now: Instant) -> bool {
-        let mut active = false;
+        let mut active = self.zoom_motion.step(&mut self.view, now);
         for p in &mut self.press {
             if p.active() {
                 active |= p.step(now);
@@ -309,6 +310,8 @@ impl Model {
     /// Recompute the image viewport and content-aware control placement when
     /// the window or the docked sidebar width/inset changes.
     fn recompute_geometry(&mut self) {
+        let previous_viewport = self.view.viewport;
+        let previous_origin = self.view_left;
         let top = self.view_offset();
         let l = self.layout();
         self.content_left = l.left * self.dpi;
@@ -326,6 +329,9 @@ impl Model {
             (self.window.0 - self.view_left - margin).max(1.),
             (self.window.1 - top - margin * 2.).max(1.),
         );
+        if previous_viewport != self.view.viewport || previous_origin != self.view_left {
+            self.zoom_motion.cancel();
+        }
         self.view.constrain();
         let l = self.layout();
         self.film.refresh(l, &self.files);
@@ -428,17 +434,10 @@ impl Model {
         self.info_hit(pointer) == Some(info::PanelHit::Resize)
     }
     fn reveals_chrome(&self, pointer: Point) -> bool {
-        if self.photo.active || self.info.is_resizing() || self.info_contains(pointer) {
-            return false;
-        }
         let l = self.layout();
-        let live_hit = self.live.clip.is_some() && l.live().contains(pointer);
-        let film_hit = self.film.is_open()
-            && self.files.len() > 1
-            && filmstrip::layout(l, self.files.len(), self.film.scroll())
-                .strip
-                .contains(pointer);
-        l.reveal_bottom(pointer) || l.edge_near(pointer) || live_hit || film_hit
+        !self.photo.active && !self.info.is_resizing()
+            && pointer.0 >= 0. && pointer.0 <= l.w
+            && pointer.1 >= l.caption_height() && pointer.1 <= l.h
     }
     /// Interactive chrome surface (not only its buttons) must swallow clicks
     /// now that the photo also extends underneath the floating toolbar.
@@ -450,6 +449,7 @@ impl Model {
             return false;
         }
         let l = self.layout();
+        if l.fullscreen_exit(pointer).is_some_and(|b| b.contains(pointer)) { return true; }
         if l.toolbar().contains(pointer) {
             return true;
         }
@@ -479,7 +479,7 @@ impl Model {
             };
         }
         if !self.chrome_interactive() {
-            return None;
+            return l.edge_hit(self.mouse);
         }
         if let Some(strip) = self.film_layout(true).filter(|s| s.strip.contains(self.mouse)) {
             return strip.sort_button().contains(self.mouse).then_some(Action::Sort);
@@ -574,14 +574,6 @@ impl Model {
             self.apply_theme(hwnd, self.theme_pref.resolve(system_dark));
         }
     }
-    unsafe fn toggle_photo_chrome(&mut self, hwnd: HWND) {
-        let target = chrome_after_click(self.chrome_mode);
-        if target == ChromeMode::Visible {
-            self.show_chrome(hwnd);
-        } else {
-            self.set_chrome_mode(hwnd, target);
-        }
-    }
     unsafe fn resize(&mut self, hwnd: HWND) {
         self.clear_tip(hwnd);
         let mut r = RECT::default();
@@ -634,6 +626,7 @@ fn hit_test_logical(
 ) -> i32 {
     if let Some(action) = caption::button_at(w, zoomed, logical) {
         return match action {
+            CaptionAction::Fullscreen => HTCLIENT,
             CaptionAction::Minimize => HTMINBUTTON,
             CaptionAction::Maximize | CaptionAction::Restore => HTMAXBUTTON,
             CaptionAction::Close => HTCLOSE,
@@ -676,28 +669,13 @@ fn hit_test_logical(
     HTCLIENT as i32
 }
 
-/// Returns the mode after a pointer move plus the hide timer to arm. Controls
-/// wake only from reveal zones; leaving one starts a short collapse timer, and
-/// pointer motion over the bare image never keeps already-visible controls up.
-fn chrome_after_pointer(
-    mode: ChromeMode,
-    reveal: bool,
-    was_reveal: bool,
-    interacting: bool,
-) -> (ChromeMode, Option<u32>) {
-    let next = chrome_after_move(mode, reveal);
-    if next != mode {
-        return (next, Some(HIDE_DELAY));
-    }
-    if mode == ChromeMode::Visible {
-        if reveal || interacting {
-            return (mode, Some(HIDE_DELAY));
-        }
-        if was_reveal {
-            return (mode, Some(LEAVE_HIDE_DELAY));
-        }
-    }
-    (mode, None)
+/// Any genuine pointer movement in the canvas reveals controls and rearms the idle timer.
+/// Clicks never toggle visibility; an idle timeout or leaving the viewer hides them.
+fn chrome_after_pointer(mode: ChromeMode, moved_inside: bool, interacting: bool) -> (ChromeMode, Option<u32>) {
+    let next = chrome_after_move(mode, moved_inside);
+    if moved_inside || (interacting && next == ChromeMode::Visible) {
+        (next, Some(HIDE_DELAY))
+    } else { (next, None) }
 }
 
 /// Remember the restored bounds and maximized state. While fullscreen the
@@ -855,7 +833,12 @@ unsafe fn sync_window_corners(hwnd: HWND, dark: bool, fullscreen: bool) {
 }
 
 unsafe fn post_caption_command(hwnd: HWND, action: CaptionAction) {
+    if action == CaptionAction::Fullscreen {
+        let _ = PostMessageW(Some(hwnd), TOGGLE, WPARAM(0), LPARAM(0));
+        return;
+    }
     let command = match action {
+        CaptionAction::Fullscreen => unreachable!(),
         CaptionAction::Minimize => SC_MINIMIZE,
         CaptionAction::Maximize => SC_MAXIMIZE,
         CaptionAction::Restore => SC_RESTORE,
@@ -908,6 +891,7 @@ impl App {
     }
     unsafe fn load(&mut self, follow: filmstrip::Follow) {
         let m = &mut self.m;
+        m.zoom_motion.cancel();
         m.live.clear_clip();
         m.gif.stop(self.hwnd);
         m.hold_armed = false;
@@ -925,6 +909,7 @@ impl App {
         m.error = false;
         m.slow = false;
         m.photo = PhotoGesture::default();
+        if let Some(edge) = m.edge_press.take() { m.press_up(edge, Instant::now()); }
         m.last_clean_photo_click = false;
         m.sync_anim_timer(self.hwnd);
         if m.chrome_mode == ChromeMode::Visible && !m.error {
@@ -1035,6 +1020,7 @@ impl App {
         if m.info.refresh_pending() {
             SetTimer(Some(self.hwnd), INFO_SLOW, INFO_REFRESH_DELAY, None);
         }
+        m.zoom_motion.cancel();
         m.view = View::default();
         m.resize(self.hwnd);
         m.sync_anim_timer(self.hwnd);
@@ -1113,6 +1099,7 @@ impl App {
             return;
         }
         let m = &mut self.m;
+        if matches!(action, Rotate | Actual | Fit | In | Out) { m.zoom_motion.cancel(); }
         let v = &mut m.view;
         match action {
             Mute if m.live.clip.is_some() => {
@@ -1138,9 +1125,6 @@ impl App {
                 } else {
                     m.live.start(self.hwnd, false)
                 }
-            }
-            Android => {
-                let _ = PostMessageW(Some(self.hwnd), OPEN_ANDROID, WPARAM(0), LPARAM(0));
             }
             Open | OpenFolder => {
                 m.live.stop();
@@ -1222,7 +1206,7 @@ impl App {
         let layout = m.layout();
         let before = m.hover();
         let prev = m.mouse;
-        let was_reveal = m.reveals_chrome(prev);
+        let before_exit = layout.fullscreen_exit(prev).is_some();
         let before_film = m.film_cell(prev);
         let before_edge = layout.edge(prev).is_some();
         let before_interactive = m.chrome_interactive();
@@ -1243,11 +1227,7 @@ impl App {
                 redraw(self.hwnd);
             }
         }
-        let caption_hover = if m.caption.pressed.is_some() {
-            m.caption_button(m.mouse)
-        } else {
-            None
-        };
+        let caption_hover = m.caption_button(m.mouse).filter(|action| m.caption.pressed.is_some() || *action == CaptionAction::Fullscreen);
         if m.caption.hover != caption_hover {
             m.caption.hover = caption_hover;
             redraw(self.hwnd);
@@ -1262,10 +1242,10 @@ impl App {
                 m.sync_anim_timer(self.hwnd);
             }
         }
-        let reveal = m.reveals_chrome(m.mouse);
+        let reveal = m.mouse != prev && m.reveals_chrome(m.mouse);
         let interacting = m.photo.active || m.pressed.is_some() || m.film.is_capturing();
         let (next_mode, timer) =
-            chrome_after_pointer(m.chrome_mode, reveal, was_reveal, interacting);
+            chrome_after_pointer(m.chrome_mode, reveal, interacting);
         if next_mode != m.chrome_mode {
             m.show_chrome(self.hwnd);
         } else if let Some(delay) = timer {
@@ -1289,7 +1269,8 @@ impl App {
         let after = m.hover();
         let after_film = m.film_cell(m.mouse);
         let after_edge = layout.edge(m.mouse).is_some();
-        let surface_changed = before_edge != after_edge
+        let surface_changed = before_exit != layout.fullscreen_exit(m.mouse).is_some()
+            || before_edge != after_edge
             || before_interactive != m.chrome_interactive()
             || before_info_close != after_info_close;
         let target = after.filter(|_| !m.files.is_empty());
@@ -1438,7 +1419,7 @@ impl App {
                         // the controls up.
                         let keep = m.photo.active
                             || m.pressed.is_some()
-                            || m.film.is_capturing();
+                            || m.film.is_capturing() || m.info.is_resizing();
                         if keep {
                             SetTimer(Some(hwnd), CHROME, 900, None);
                         } else {
@@ -1463,7 +1444,7 @@ impl App {
                 } else if wp.0 == ANIM {
                     let now = Instant::now();
                     if m.step_animations(now) {
-                        SetTimer(Some(hwnd), ANIM, 16, None);
+                        SetTimer(Some(hwnd), ANIM, if m.zoom_motion.active() { 10 } else { 16 }, None);
                     }
                 } else if wp.0 == INFO_SLOW {
                     if m.info.promote_pending() {
@@ -1529,17 +1510,13 @@ impl App {
                     return Some(LRESULT(0));
                 }
                 m.suppress_tip(hwnd);
-                if m.chrome_mode == ChromeMode::Visible
-                    && !m.error
-                    && m.reveals_chrome(m.mouse)
-                {
-                    SetTimer(Some(hwnd), CHROME, HIDE_DELAY, None);
-                }
+                m.last_clean_photo_click = false;
+                if !m.error && !m.files.is_empty() { m.show_chrome(hwnd); }
                 let anchor = m.view_point(Point(anchor.x as f32, anchor.y as f32));
-                m.view.zoom(
-                    m.view.scale() * 1.2_f32.powf(steps),
-                    anchor,
-                );
+                if m.image_ready() {
+                    m.zoom_motion.wheel(&mut m.view, steps, anchor, Instant::now());
+                    m.sync_anim_timer(hwnd);
+                }
                 redraw(hwnd);
             }
             WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
@@ -1556,13 +1533,15 @@ impl App {
                     redraw(hwnd);
                     return Some(LRESULT(0));
                 }
-                // The canvas is a desktop viewer: a second photo click never
-                // zooms, nor does it toggle the chrome a second time. Buttons
-                // still accept a second normal click and caption double-click
-                // stays in the operating system's non-client message path.
+                // Double-click only changes zoom. A single clean click does not toggle controls.
                 if m.last_clean_photo_click && m.pixels.is_some() {
                     m.last_clean_photo_click = false;
                     m.suppress_tip(hwnd);
+                    let local = m.view_point(p);
+                    if m.image_ready() && m.view.on_image(local) {
+                        m.zoom_motion.double_click(&mut m.view, local, Instant::now());
+                        m.sync_anim_timer(hwnd);
+                    }
                     redraw(hwnd);
                 } else {
                     return self.event(WM_LBUTTONDOWN, wp, lp);
@@ -1572,6 +1551,15 @@ impl App {
                 let logical = Point(p.0 / m.dpi, p.1 / m.dpi);
                 m.mouse = logical;
                 m.suppress_tip(hwnd);
+                if m.caption_button(logical) == Some(CaptionAction::Fullscreen) {
+                    if m.pixels.is_some() {
+                        m.caption.hover = Some(CaptionAction::Fullscreen);
+                        m.caption.pressed = Some(CaptionAction::Fullscreen);
+                        SetCapture(hwnd);
+                        redraw(hwnd);
+                    }
+                    return Some(LRESULT(0));
+                }
                 if m.film_contains(logical) && m.hover() != Some(Action::Sort) {
                     m.last_clean_photo_click = false;
                     let cell = m.film_cell(logical);
@@ -1604,6 +1592,18 @@ impl App {
                         }
                     }
                 }
+                // Broad side hit zones distinguish a clean page click from a real pan.
+                let edge = hit.filter(|a| matches!(a, Action::Prev | Action::Next) && m.layout().edge_hit(logical) == Some(*a));
+                if let Some(action) = edge.filter(|_| m.image_ready()) {
+                    m.zoom_motion.cancel();
+                    m.edge_press = Some(action);
+                    m.photo = PhotoGesture::begin(local, DRAG_SLOP * m.dpi);
+                    m.press_down(action, Instant::now());
+                    m.sync_anim_timer(hwnd);
+                    SetCapture(hwnd);
+                    redraw(hwnd);
+                    return Some(LRESULT(0));
+                }
                 m.pressed = hit;
                 if let Some(a) = hit {
                     m.press_down(a, Instant::now());
@@ -1621,6 +1621,8 @@ impl App {
                     && local.1 >= 0.
                     && local.1 < m.view.viewport.1
                 {
+                    m.zoom_motion.cancel();
+                    m.sync_anim_timer(hwnd);
                     m.photo = PhotoGesture::begin(local, DRAG_SLOP * m.dpi);
                     m.hold_armed = !m.live.active()
                         && m.live.clip.is_some()
@@ -1689,6 +1691,16 @@ impl App {
                 }
                 let action = raw_pressed.filter(|&a| is_up && Some(a) == m.hover());
                 let gesture = std::mem::replace(&mut m.photo, PhotoGesture::default());
+                if let Some(edge) = m.edge_press.take() {
+                    m.press_up(edge, Instant::now());
+                    m.sync_anim_timer(hwnd);
+                    if is_up { let _ = ReleaseCapture(); }
+                    if is_up && gesture.clean_click() && m.layout().edge_hit(m.mouse) == Some(edge) {
+                        self.act(edge);
+                    }
+                    redraw(hwnd);
+                    return Some(LRESULT(0));
+                }
                 if is_up {
                     let _ = ReleaseCapture();
                 } else {
@@ -1700,7 +1712,6 @@ impl App {
                 } else if is_up && gesture.active {
                     if gesture.clean_click() && m.pixels.is_some() {
                         m.last_clean_photo_click = true;
-                        m.toggle_photo_chrome(hwnd);
                     } else {
                         m.last_clean_photo_click = false;
                         if m.chrome_mode == ChromeMode::Visible && !m.error {
@@ -1807,6 +1818,7 @@ impl App {
                 let logical = Point(pt.x as f32 / m.dpi, pt.y as f32 / m.dpi);
                 if let Some(action) = m.caption_button(logical) {
                     let expected = match action {
+                        CaptionAction::Fullscreen => HTCLIENT,
                         CaptionAction::Minimize => HTMINBUTTON,
                         CaptionAction::Maximize | CaptionAction::Restore => HTMAXBUTTON,
                         CaptionAction::Close => HTCLOSE,
@@ -2032,11 +2044,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             update::complete(hwnd, cell);
             return LRESULT(0);
         }
-        if msg == OPEN_ANDROID {
-            let lang = cell.borrow().m.lang;
-            settings::open_android(hwnd, lang);
-            return LRESULT(0);
-        }
         if msg == PICK {
             let (lang, last_dir) = {
                 let app = cell.borrow();
@@ -2080,8 +2087,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 Some(settings::Command::Theme(preference)) => {
                     cell.borrow_mut().m.set_theme_preference(hwnd, preference)
                 }
-                Some(settings::Command::About) => settings::about(hwnd, lang),
-                Some(settings::Command::Android) => settings::open_android(hwnd, lang),
+                Some(settings::Command::About) => {
+                    if settings::about(hwnd, lang) { update::check(hwnd, cell); }
+                }
                 Some(settings::Command::Update) => update::check(hwnd, cell),
                 Some(settings::Command::Info) => cell.borrow_mut().toggle_info(),
                 None => {}
@@ -2185,6 +2193,7 @@ unsafe fn run() -> Result<()> {
         },
     );
     app.borrow_mut().m.resize(hwnd);
+    update::check_automatically(hwnd, &app);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         let _ = TranslateMessage(&msg);
@@ -2217,28 +2226,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn android_link_only_responds_on_a_visible_welcome_screen() {
+    fn empty_welcome_has_no_promo_hit_area() {
         let mut m = Model::default();
         for dpi in [1., 1.25, 1.5, 2.] {
             m.dpi = dpi;
             m.window = Point(800. * dpi, 600. * dpi);
-            let link = m.layout().android_link().unwrap();
-            m.mouse = Point(link.x, link.y);
-            assert_eq!(m.hover(), Some(Action::Android));
-            assert!(!m.layout().folder().contains(m.mouse));
-            m.loading = true;
+            m.mouse = Point(400., 564.);
             assert_eq!(m.hover(), None);
-            m.loading = false;
-            m.files.push("demo.jpg".into());
-            assert_ne!(m.hover(), Some(Action::Android));
-            m.files.clear();
-        }
-        for (w, h) in [(380., 600.), (900., 390.)] {
-            m.dpi = 1.;
-            m.window = Point(w, h);
-            assert!(m.layout().android_link().is_none());
-            m.mouse = Point(w / 2., h - 36.);
-            assert_ne!(m.hover(), Some(Action::Android));
         }
     }
 
@@ -2341,44 +2335,13 @@ mod tests {
     }
 
     #[test]
-    fn chrome_motion_reveals_only_from_reveal_zones_and_collapses_on_leave() {
-        // Hidden controls stay hidden over the bare image and wake in a zone.
-        assert_eq!(
-            chrome_after_pointer(ChromeMode::AutoHidden, false, false, false),
-            (ChromeMode::AutoHidden, None)
-        );
-        assert_eq!(
-            chrome_after_pointer(ChromeMode::AutoHidden, true, false, false),
-            (ChromeMode::Visible, Some(HIDE_DELAY))
-        );
-        assert_eq!(
-            chrome_after_pointer(ChromeMode::Immersed, false, false, false),
-            (ChromeMode::Immersed, None)
-        );
-        assert_eq!(
-            chrome_after_pointer(ChromeMode::Immersed, true, false, false),
-            (ChromeMode::Visible, Some(HIDE_DELAY))
-        );
-        // Moving inside a reveal zone keeps the idle timer alive; moving over
-        // the photo with the controls already visible does not extend it.
-        assert_eq!(
-            chrome_after_pointer(ChromeMode::Visible, true, true, false),
-            (ChromeMode::Visible, Some(HIDE_DELAY))
-        );
-        assert_eq!(
-            chrome_after_pointer(ChromeMode::Visible, false, false, false),
-            (ChromeMode::Visible, None)
-        );
-        // Leaving a reveal zone collapses quickly. Active interactions stay up.
-        assert_eq!(
-            chrome_after_pointer(ChromeMode::Visible, false, true, false),
-            (ChromeMode::Visible, Some(LEAVE_HIDE_DELAY))
-        );
-        assert_eq!(
-            chrome_after_pointer(ChromeMode::Visible, false, true, true),
-            (ChromeMode::Visible, Some(HIDE_DELAY))
-        );
-        assert!(HIDE_DELAY > LEAVE_HIDE_DELAY);
+    fn chrome_visibility_depends_on_motion_and_idle_not_clicks() {
+        assert_eq!(chrome_after_pointer(ChromeMode::AutoHidden, false, false), (ChromeMode::AutoHidden, None));
+        assert_eq!(chrome_after_pointer(ChromeMode::AutoHidden, true, false), (ChromeMode::Visible, Some(HIDE_DELAY)));
+        assert_eq!(chrome_after_pointer(ChromeMode::Visible, true, false), (ChromeMode::Visible, Some(HIDE_DELAY)));
+        assert_eq!(chrome_after_pointer(ChromeMode::Visible, false, false), (ChromeMode::Visible, None));
+        assert_eq!(chrome_after_pointer(ChromeMode::Visible, false, true), (ChromeMode::Visible, Some(HIDE_DELAY)));
+        assert_eq!(HIDE_DELAY, 3000);
     }
 
     #[test]
@@ -2397,15 +2360,18 @@ mod tests {
         assert_eq!(hit(w - 37., 0., false), HTMAXBUTTON as i32);
         assert_eq!(hit(w - 73., 0., false), HTMINBUTTON as i32);
         // Just left of the buttons, the titlebar and top border still work.
-        assert_eq!(hit(w - 110., 3., false), HTTOP as i32);
-        assert_eq!(hit(w - 110., 16., false), HTCAPTION as i32);
+        assert_eq!(hit(w - 110., 3., false), HTCLIENT as i32);
+        assert_eq!(hit(w - 110., 16., false), HTCLIENT as i32);
+        assert_eq!(hit(w - 146., 3., false), HTTOP as i32);
+        assert_eq!(hit(w - 146., 16., false), HTCAPTION as i32);
         // Below the buttons the right edge still resizes.
         assert_eq!(hit(w - 3., caption::HEIGHT + 8., false), HTRIGHT as i32);
         assert_eq!(hit(2., 2., false), HTTOPLEFT as i32);
         // Maximized: no resize band, buttons still hit close/restore.
         assert_eq!(hit(w - 1., 0., true), HTCLOSE as i32);
         assert_eq!(hit(w - 37., 0., true), HTMAXBUTTON as i32);
-        assert_eq!(hit(w - 110., 16., true), HTCAPTION as i32);
+        assert_eq!(hit(w - 110., 16., true), HTCLIENT as i32);
+        assert_eq!(hit(w - 146., 16., true), HTCAPTION as i32);
         assert_eq!(hit(2., 2., true), HTCAPTION as i32);
         assert_eq!(hit(200., 200., false), HTCLIENT as i32);
     }

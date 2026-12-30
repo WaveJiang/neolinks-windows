@@ -10,6 +10,7 @@ use std::{
     mem::ManuallyDrop,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
+    time::{Duration, Instant},
 };
 use windows::{
     core::{w, Interface, Result},
@@ -352,12 +353,13 @@ fn action_icon(action: Action, full: bool, dark: bool) -> Option<usize> {
         Action::Theme => Some(I_MOON),
         Action::Info => Some(I_INFO),
         Action::Live | Action::Mute | Action::Gif | Action::Actual | Action::More
-        | Action::CopyImage | Action::OpenFolder | Action::Android | Action::Sort
+        | Action::CopyImage | Action::OpenFolder | Action::Sort
         | Action::CopyName | Action::CopyPath | Action::RevealFile => None,
     }
 }
 
-const GLASS_SLOTS: usize = 6;
+const GLASS_SLOTS: usize = 7;
+const G_FULLSCREEN_EXIT: usize = 6;
 const G_TOOLBAR: usize = 0;
 const G_TOAST: usize = 1;
 const G_EDGE_LEFT: usize = 2;
@@ -369,6 +371,7 @@ pub(crate) const G_FILMSTRIP: usize = 5;
 struct GlassEntry {
     key: Option<GlassKey>,
     bitmap: Option<ID2D1Bitmap>,
+    sampled_at: Option<Instant>,
 }
 
 const FILM_BITMAP_LIMIT: usize = 128;
@@ -431,7 +434,6 @@ pub struct Painter {
     d2d: ID2D1Factory,
     rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
-    scrim: ID2D1LinearGradientBrush,
     sheen: ID2D1LinearGradientBrush,
     shade: ID2D1LinearGradientBrush,
     edge: ID2D1LinearGradientBrush,
@@ -563,37 +565,6 @@ impl Painter {
         let icons = make_icons(&d2d)?;
         let logo = rt.CreateBitmapFromWicBitmap(&photos::logo()?, None)?;
         let wordmark = rt.CreateBitmapFromWicBitmap(&photos::wordmark()?, None)?;
-        let scrim_stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.,
-                color: color_alpha(0x000000, 0.),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.24,
-                color: color_alpha(0x000000, 0.38 * 0.22),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.54,
-                color: color_alpha(0x000000, 0.38 * 0.66),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.,
-                color: color_alpha(0x000000, 0.38),
-            },
-        ];
-        let stop_collection = rt.CreateGradientStopCollection(
-            &scrim_stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        )?;
-        let scrim = rt.CreateLinearGradientBrush(
-            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2::new(0., 0.),
-                endPoint: Vector2::new(0., 1.),
-            },
-            None,
-            &stop_collection,
-        )?;
         let edge_stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.,
@@ -777,7 +748,6 @@ impl Painter {
             d2d,
             rt,
             brush,
-            scrim,
             sheen,
             shade,
             edge,
@@ -1334,10 +1304,21 @@ impl Painter {
         self.shade.SetOpacity(1.);
         self.edge.SetOpacity(1.);
     }
-    unsafe fn ensure_glass(&mut self, slot: usize, spec: &GlassSpec<'_>) -> bool {
+    unsafe fn ensure_glass(&mut self, slot: usize, spec: &GlassSpec<'_>, zooming: bool) -> bool {
         let key = spec.key();
-        if self.glass[slot].key == Some(key) && self.glass[slot].bitmap.is_some() {
-            return true;
+        let entry = &self.glass[slot];
+        if entry.bitmap.is_some() {
+            if entry.key == Some(key) { return true; }
+            // Glass is a small decorative patch, not the photo itself. During a
+            // transform, reuse it for up to 40ms only for the same image/surface.
+            if zooming && entry.sampled_at.is_some_and(|at| at.elapsed() < Duration::from_millis(40)) {
+                if let Some(old) = entry.key {
+                    let mut stable = key;
+                    stable.scale = old.scale;
+                    stable.pan = old.pan;
+                    if stable == old { return true; }
+                }
+            }
         }
         let patch = spec.sample();
         let size = D2D_SIZE_U {
@@ -1376,6 +1357,7 @@ impl Painter {
             self.glass[slot].bitmap = Some(bitmap);
         }
         self.glass[slot].key = Some(key);
+        self.glass[slot].sampled_at = Some(Instant::now());
         true
     }
     /// Samples only this control's local backdrop patch, clips to the rounded
@@ -1424,7 +1406,7 @@ impl Painter {
             blur_logical: blur,
             warp_logical: warp,
         };
-        if !self.ensure_glass(slot, &spec) {
+        if !self.ensure_glass(slot, &spec, m.zoom_motion.active()) {
             return false;
         }
         let bitmap = match self.glass[slot].bitmap.clone() {
@@ -1644,23 +1626,6 @@ impl Painter {
             }
         }
     }
-    unsafe fn fullscreen_scrim(&self, l: Layout, alpha: f32) {
-        let height = 152.;
-        let top = (l.h - height).max(0.);
-        let left = l.left;
-        let width = (l.w - left).max(1.);
-        self.scrim
-            .SetStartPoint(Vector2::new(left + width / 2., top));
-        self.scrim.SetEndPoint(Vector2::new(left + width / 2., l.h));
-        self.scrim.SetOpacity(alpha);
-        let area = D2D_RECT_F {
-            left,
-            top,
-            right: l.w,
-            bottom: l.h,
-        };
-        let _ = self.rt.FillRectangle(&area, &self.scrim);
-    }
     pub(crate) unsafe fn tooltip(&self, l: Layout, p: &Palette, cx: f32, cy: f32, text: &str) {
         // Small text-fitting flat hint; no extra shadow, blur or large capsule.
         let area_left = l.left;
@@ -1713,14 +1678,7 @@ impl Painter {
                 folder.height, SMALL, if hovered { p.ink } else { p.accent },
                 m.dpi, m.press_scale(folder.action),
             );
-            if let Some(link) = l.android_link() {
-                self.text_in(ANDROID_HINT[lang], link.x, link.y - 25., content_width - 16., 24., SMALL, p.muted);
-                let color = if m.hover() == Some(link.action) { p.ink } else { p.accent };
-                self.text_scaled_in(
-                    ANDROID_LINK[lang], link.x, link.y, link.width, link.height,
-                    SMALL, color, m.dpi, m.press_scale(link.action),
-                );
-            }
+
         }
     }
     unsafe fn controls(&mut self, m: &Model, l: Layout, p: &Palette) {
@@ -1730,9 +1688,6 @@ impl Painter {
         let hovered = m.hover();
         let dark = m.theme.dark();
         let (tint, tint_alpha) = frosted_tint(dark);
-        if l.full {
-            self.fullscreen_scrim(l, self.alpha);
-        }
         crate::filmstrip::draw(self, m, l, p);
         if m.live.clip.is_some() {
             let b = l.live();
@@ -1761,8 +1716,14 @@ impl Painter {
                 );
             }
         }
-        if let Some(edge) = l.edge(m.mouse).filter(|_| !m.photo.active) {
-            let hover = hovered == Some(edge.action) && edge.contains(m.mouse);
+        if let Some(exit) = l.fullscreen_exit(m.mouse) {
+            let hover = hovered == Some(Action::Full) && exit.contains(m.mouse);
+            self.draw_frosted(G_FULLSCREEN_EXIT, m, l, p, rect(exit.x, exit.y, exit.width, exit.height),
+                12., tint, tint_alpha, hover.then_some((p.hover, 0.30)));
+            self.icon_scaled(I_EXIT, exit.x, exit.y, if hover { p.accent } else { p.ink }, m.dpi, m.press_scale(Action::Full));
+        }
+        if let Some(edge) = l.edge(m.mouse).filter(|_| !m.photo.active || (m.edge_press.is_some() && !m.photo.moved)) {
+            let hover = hovered == Some(edge.action) || m.edge_press == Some(edge.action);
             let slot = if edge.action == Action::Prev {
                 G_EDGE_LEFT
             } else {
@@ -2088,8 +2049,10 @@ impl Painter {
         if let Some((_, image)) = self.video.as_ref().or(self.image.as_ref()) {
             let v = &m.view;
             let Point(cx, cy) = v.center();
-            let x = (m.view_left + cx + v.pan.0).round();
-            let y = (view_top + m.view_margin + cy + v.pan.1).round();
+            let zooming = m.zoom_motion.active();
+            let snap = |p: f32| if zooming { p } else { p.round() };
+            let x = snap(m.view_left + cx + v.pan.0);
+            let y = snap(view_top + m.view_margin + cy + v.pan.1);
             let (mut w, mut h, mut turns) = (v.size.0, v.size.1, v.turns);
             if let Some(frame) = &m.live.frame {
                 let (fw, fh) = (frame.pixels.w as f32, frame.pixels.h as f32);
@@ -2099,8 +2062,8 @@ impl Painter {
                 h = fh * scale;
                 turns += frame.turns;
             }
-            let w = (w * v.scale()).round().max(1.);
-            let h = (h * v.scale()).round().max(1.);
+            let w = snap(w * v.scale()).max(1.);
+            let h = snap(h * v.scale()).max(1.);
             if !l.full {
                 let (ow, oh) = if turns % 2 == 1 { (h, w) } else { (w, h) };
                 self.image_shadow(x, y, ow, oh, m.dpi, m.theme.dark());
@@ -2109,8 +2072,8 @@ impl Painter {
                 &(Matrix3x2::rotation(turns as f32 * 90.) * Matrix3x2::translation(x, y)),
             );
             let mut dest = rect(0., 0., w, h);
-            dest.left = dest.left.round();
-            dest.top = dest.top.round();
+            dest.left = snap(dest.left);
+            dest.top = snap(dest.top);
             dest.right = dest.left + w;
             dest.bottom = dest.top + h;
             self.rt.DrawBitmap(

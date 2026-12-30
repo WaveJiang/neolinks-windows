@@ -24,4 +24,9 @@ assert 0 < w <= 256 and 0 < h <= 256
 ico = struct.pack("<HHHBBBBHHII", 0, 1, 1, w % 256, h % 256, 0, 0, 1, 32, len(png), 22)
 (out / "viewer.ico").write_bytes(ico + png)
 (out / "notices.txt").write_bytes((root / "THIRD_PARTY_NOTICES.txt").read_bytes())
-(out / "viewer.rc").write_text('1 ICON "viewer.ico"\n2 RCDATA "notices.txt"\n', encoding="ascii")
+(out / "viewer.manifest").write_text('''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency>
+</assembly>
+''', encoding="utf-8")
+(out / "viewer.rc").write_text('1 ICON "viewer.ico"\n2 RCDATA "notices.txt"\n1 24 "viewer.manifest"\n', encoding="ascii")

@@ -1,4 +1,5 @@
 use crate::{caption, strings::*};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Point(pub f32, pub f32);
@@ -107,6 +108,69 @@ impl View {
 
 }
 
+/// Continuous wheel motion in log-scale space. Each notch changes the target by
+/// the same ratio; retargeting starts from the actually displayed transform.
+#[derive(Default, Debug)]
+pub struct ZoomMotion {
+    motion: Option<ZoomSegment>,
+}
+#[derive(Clone, Copy, Debug)]
+struct ZoomSegment {
+    from: f32,
+    target: f32,
+    anchor: Point,
+    started: Instant,
+    reset_at_end: bool,
+}
+impl ZoomMotion {
+    const DURATION_MS: f32 = 145.;
+    pub fn active(&self) -> bool { self.motion.is_some() }
+    pub fn cancel(&mut self) { self.motion = None; }
+    pub fn wheel(&mut self, view: &mut View, steps: f32, anchor: Point, now: Instant) {
+        if view.size.0 <= 0. || !steps.is_finite() || steps == 0. { return; }
+        self.step(view, now);
+        let from = view.scale();
+        let base = self.motion.map_or(from, |m| m.target);
+        let target = (base * 1.2_f32.powf(steps)).clamp(0.01, 32.);
+        if (target / from - 1.).abs() < 0.00001 {
+            self.cancel();
+            return;
+        }
+        self.motion = Some(ZoomSegment { from, target, anchor, started: now, reset_at_end: false });
+    }
+    pub fn double_click(&mut self, view: &mut View, anchor: Point, now: Instant) {
+        if view.size.0 <= 0. { return; }
+        self.step(view, now);
+        let from = view.scale();
+        let intended = self.motion.map_or(from, |m| m.target);
+        let mut fitted = view.clone();
+        fitted.reset();
+        let fit = fitted.scale();
+        let reset_at_end = intended > fit * 1.01;
+        let target = if reset_at_end { fit } else { (fit * 2.5).clamp(0.01, 32.) };
+        if (target / from - 1.).abs() < 0.00001 {
+            if reset_at_end { view.reset(); }
+            self.cancel();
+            return;
+        }
+        self.motion = Some(ZoomSegment { from, target, anchor, started: now, reset_at_end });
+    }
+    pub fn step(&mut self, view: &mut View, now: Instant) -> bool {
+        let Some(m) = self.motion else { return false };
+        let t = (now.saturating_duration_since(m.started).as_secs_f32() * 1000. / Self::DURATION_MS).clamp(0., 1.);
+        if t >= 1. {
+            view.zoom(m.target, m.anchor);
+            if m.reset_at_end { view.reset(); }
+            self.cancel();
+        } else if t > 0. {
+            // Ease out without overshoot and interpolate multiplicative scale.
+            let progress = 1. - (1. - t).powi(3);
+            view.zoom((m.from.ln() + (m.target.ln() - m.from.ln()) * progress).exp(), m.anchor);
+        }
+        self.active()
+    }
+}
+
 pub const BAR: f32 = 60.;
 /// Clear space between the fitted photo and the window frame in windowed
 /// mode, wide enough for the full soft shadow to show.
@@ -116,20 +180,18 @@ pub const CONTROLS_FADE_MS: f32 = 300.;
 pub const PRESSED_ICON_SCALE: f32 = 0.84;
 pub const LIVE_BADGE_MS: f32 = 1000.;
 pub const DRAG_SLOP: f32 = 4.;
-pub const REVEAL_ZONE: f32 = 88.;
 const BUTTON_HEIGHT: f32 = 36.;
 const COMPACT_BUTTON_HEIGHT: f32 = 34.;
 const EDGE_MARGIN: f32 = 10.;
 const EDGE_SIZE: f32 = 40.;
-const EDGE_ZONE: f32 = 70.;
-const EDGE_REACH: f32 = 72.;
+const EDGE_TOP_GUARD: f32 = 44.;
+const EDGE_BOTTOM_GUARD: f32 = 104.;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum ChromeMode {
     #[default]
     Visible,
     AutoHidden,
-    Immersed,
 }
 
 impl ChromeMode {
@@ -153,15 +215,8 @@ pub fn fade_alpha(from: f32, to: f32, elapsed_ms: f32) -> f32 {
 pub fn chrome_after_move(mode: ChromeMode, reveal: bool) -> ChromeMode {
     match mode {
         ChromeMode::Visible => ChromeMode::Visible,
-        ChromeMode::AutoHidden | ChromeMode::Immersed if reveal => ChromeMode::Visible,
-        ChromeMode::AutoHidden | ChromeMode::Immersed => mode,
-    }
-}
-
-pub fn chrome_after_click(mode: ChromeMode) -> ChromeMode {
-    match mode {
-        ChromeMode::Visible => ChromeMode::Immersed,
-        ChromeMode::AutoHidden | ChromeMode::Immersed => ChromeMode::Visible,
+        ChromeMode::AutoHidden if reveal => ChromeMode::Visible,
+        ChromeMode::AutoHidden => mode,
     }
 }
 
@@ -277,7 +332,6 @@ pub enum Action {
     CopyPath,
     RevealFile,
     OpenFolder,
-    Android,
     Sort,
 }
 use Action::*;
@@ -312,7 +366,6 @@ impl Action {
             CopyPath => (COPY_PATH, "Ctrl+Shift+C"),
             RevealFile => (REVEAL_FILE, "Ctrl+Shift+E"),
             OpenFolder => (OPEN_FOLDER, "Ctrl+Shift+O"),
-            Android => (ANDROID_LINK, ""),
             Sort => (SORT_PHOTOS, "S"),
         };
         (name[lang], key)
@@ -395,13 +448,6 @@ impl Layout {
     pub fn folder(self) -> Button {
         let start = self.start();
         Button { action: OpenFolder, y: start.y + 48., height: 34., ..start }
-    }
-    pub fn android_link(self) -> Option<Button> {
-        let folder = self.folder();
-        let y = self.h - 36.;
-        // Leave room for the description and the file pickers in short windows.
-        (self.empty && self.content_width() >= 400. && y - 64. > folder.y + folder.height / 2.)
-            .then_some(Button { action: Android, x: folder.x, y, width: 196., height: 32. })
     }
     pub fn live(self) -> Button {
         Button {
@@ -489,13 +535,12 @@ impl Layout {
     pub fn edge_center_y(self) -> f32 {
         (self.h + self.caption_height()) / 2.
     }
-    pub fn reveal_bottom(self, Point(_, y): Point) -> bool {
-        y >= self.h - REVEAL_ZONE
-    }
     pub fn edge_near(self, Point(x, y): Point) -> bool {
-        self.multiple
-            && (y - self.edge_center_y()).abs() <= EDGE_REACH
-            && ((x >= self.left && x <= self.left + EDGE_ZONE) || x >= self.w - EDGE_ZONE)
+        let width = (self.content_width() * 0.16).clamp(90., 140.).min(self.content_width() * 0.25);
+        self.multiple && !self.empty
+            && y >= self.caption_height() + EDGE_TOP_GUARD
+            && y <= self.h - EDGE_BOTTOM_GUARD
+            && ((x >= self.left && x <= self.left + width) || (x >= self.w - width && x <= self.w))
     }
     pub fn edge(self, Point(x, y): Point) -> Option<Button> {
         if !self.edge_near(Point(x, y)) {
@@ -515,8 +560,12 @@ impl Layout {
             height: EDGE_SIZE,
         })
     }
-    fn edge_hit(self, p: Point) -> Option<Action> {
-        self.edge(p).filter(|b| b.contains(p)).map(|b| b.action)
+    pub fn edge_hit(self, p: Point) -> Option<Action> {
+        self.edge(p).map(|b| b.action)
+    }
+    pub fn fullscreen_exit(self, Point(x,y): Point) -> Option<Button> {
+        (self.full && !self.empty && x >= self.w - 100. && x <= self.w && y >= 0. && y <= 96.)
+            .then_some(Button { action: Full, x: self.w - 30., y: 30., width: 40., height: 40. })
     }
 
     pub fn hit(self, p: Point) -> Option<Action> {
@@ -524,9 +573,10 @@ impl Layout {
             return None;
         }
         if self.empty {
-            return [self.start(), self.folder()].into_iter().chain(self.android_link())
+            return [self.start(), self.folder()].into_iter()
                 .find(|b| b.contains(p)).map(|b| b.action);
         }
+        if self.fullscreen_exit(p).is_some_and(|b| b.contains(p)) { return Some(Full); }
         if let Some(action) = self.edge_hit(p) {
             return Some(action);
         }
@@ -542,7 +592,7 @@ impl Layout {
 mod tests {
     use super::*;
     #[test]
-    fn controls_fade_and_chrome_modes_distinguish_idle_and_immersed() {
+    fn controls_fade_between_visible_and_idle_hidden() {
         assert_eq!(CONTROLS_FADE_MS, 300.);
         assert_eq!(fade_progress(0.), 0.);
         assert_eq!(fade_progress(300.), 1.);
@@ -551,22 +601,8 @@ mod tests {
         assert!(fade_progress(80.) < fade_progress(180.));
         assert_eq!(ChromeMode::Visible.target(), 1.);
         assert_eq!(ChromeMode::AutoHidden.target(), 0.);
-        assert_eq!(ChromeMode::Immersed.target(), 0.);
         assert!(ChromeMode::Visible.interactive());
         assert!(!ChromeMode::AutoHidden.interactive());
-        assert!(!ChromeMode::Immersed.interactive());
-        assert_eq!(
-            chrome_after_click(ChromeMode::Visible),
-            ChromeMode::Immersed
-        );
-        assert_eq!(
-            chrome_after_click(ChromeMode::Immersed),
-            ChromeMode::Visible
-        );
-        assert_eq!(
-            chrome_after_click(ChromeMode::AutoHidden),
-            ChromeMode::Visible
-        );
         assert_eq!(
             chrome_after_move(ChromeMode::Visible, false),
             ChromeMode::Visible
@@ -579,27 +615,7 @@ mod tests {
             chrome_after_move(ChromeMode::AutoHidden, true),
             ChromeMode::Visible
         );
-        assert_eq!(
-            chrome_after_move(ChromeMode::Immersed, false),
-            ChromeMode::Immersed
-        );
-        assert_eq!(
-            chrome_after_move(ChromeMode::Immersed, true),
-            ChromeMode::Visible
-        );
-        let windowed = Layout {
-            w: 800.,
-            h: 600.,
-            full: false,
-            empty: false,
-            multiple: true,
 
-        left: 0.,
-        };
-        assert!(!windowed.reveal_bottom(Point(400., 600. - REVEAL_ZONE - 1.)));
-        assert!(windowed.reveal_bottom(Point(400., 600. - REVEAL_ZONE)));
-        let full = Layout { full: true, ..windowed };
-        assert!(full.reveal_bottom(Point(400., 600. - 40.)));
     }
     #[test]
     fn pressed_icon_scale_is_084_without_changing_hit_geometry() {
@@ -661,6 +677,69 @@ mod tests {
         assert!(live_badge_running(999.));
         assert!(!live_badge_running(1000.));
         assert!(!live_badge_running(1800.));
+    }
+    #[test]
+    fn wheel_zoom_interpolates_and_accumulates_exact_notches() {
+        use std::time::Duration;
+        let mut v = View { viewport: Point(800., 600.), size: Point(2400., 1800.), ..Default::default() };
+        v.zoom(1., v.center());
+        let mut z = ZoomMotion::default();
+        let start = Instant::now();
+        let anchor = Point(600., 230.);
+        let initial = v.scale();
+        z.wheel(&mut v, 1., anchor, start);
+        assert_eq!(v.scale(), initial);
+        let mut prev = initial;
+        for ms in [10, 20, 30, 40, 60, 80, 100, 120] {
+            assert!(z.step(&mut v, start + Duration::from_millis(ms)));
+            assert!(v.scale() > prev && v.scale() < 1.2);
+            let local_x = (anchor.0 - v.center().0 - v.pan.0) / v.scale();
+            assert!((local_x - 200.).abs() < 0.001);
+            prev = v.scale();
+        }
+        assert!(!z.step(&mut v, start + Duration::from_millis(150)));
+        assert!((v.scale() - 1.2).abs() < 0.00001);
+        let t = start + Duration::from_millis(200);
+        z.wheel(&mut v, 1., anchor, t);
+        let rt = t + Duration::from_millis(30);
+        z.step(&mut v, rt);
+        let before = v.scale();
+        z.wheel(&mut v, 1., anchor, rt);
+        assert!((v.scale() - before).abs() < 0.000001);
+        z.step(&mut v, rt + Duration::from_millis(160));
+        assert!((v.scale() - 1.728).abs() < 0.0001);
+        z.wheel(&mut v, -1., anchor, rt + Duration::from_millis(180));
+        z.step(&mut v, rt + Duration::from_millis(210));
+        assert!(v.scale() < 1.728 && v.scale() > 1.44);
+        z.cancel();
+        v.fit();
+        let fitted = v.scale();
+        assert!(!z.step(&mut v, rt + Duration::from_millis(400)));
+        assert_eq!(v.scale(), fitted);
+    }
+    #[test]
+    fn double_click_zoom_returns_to_fit_even_after_wheel() {
+        use std::time::Duration;
+        let mut v = View { viewport: Point(800., 600.), size: Point(2400., 1800.), ..Default::default() };
+        let fit = v.scale();
+        let mut z = ZoomMotion::default();
+        let a = Point(570., 290.);
+        let now = Instant::now();
+        z.double_click(&mut v, a, now);
+        assert!(z.step(&mut v, now + Duration::from_millis(50)));
+        assert!(v.scale() > fit && v.scale() < fit * 2.5);
+        z.step(&mut v, now + Duration::from_millis(160));
+        assert!((v.scale() - fit * 2.5).abs() < 0.0001);
+        z.double_click(&mut v, a, now + Duration::from_millis(170));
+        z.step(&mut v, now + Duration::from_millis(330));
+        assert_eq!(v.scale(), fit);
+        assert_eq!(v.pan, Point(0., 0.));
+        v.viewport = Point(600., 450.);
+        assert!(v.scale() < fit);
+        z.wheel(&mut v, 1., a, now + Duration::from_millis(340));
+        z.double_click(&mut v, a, now + Duration::from_millis(360));
+        z.step(&mut v, now + Duration::from_millis(520));
+        assert_eq!(v.scale(), 0.25);
     }
     #[test]
     fn zoom_keeps_anchor_and_limits_drag() {
@@ -889,7 +968,7 @@ mod tests {
         assert_eq!(b.toolbar().buttons[0].y, b.h - BAR / 2.);
     }
     #[test]
-    fn edge_arrows_appear_near_edges_and_hit_only_visible_button() {
+    fn edge_arrows_keep_visual_size_but_have_broad_hit_zones() {
         let l = Layout {
             w: 800.,
             h: 600.,
@@ -907,9 +986,13 @@ mod tests {
         assert_eq!(l.hit(Point(left.x, left.y)), Some(Prev));
         assert_eq!(l.hit(Point(right.x, right.y)), Some(Next));
         assert!(l.edge(Point(64., cy)).is_some());
-        assert_eq!(l.hit(Point(64., cy)), None);
+        assert_eq!(l.hit(Point(64., cy)), Some(Prev));
+        assert_eq!(l.hit(Point(100., cy - 120.)), Some(Prev));
         assert!(l.edge(Point(736., cy)).is_some());
-        assert_eq!(l.hit(Point(736., cy)), None);
+        assert_eq!(l.hit(Point(736., cy)), Some(Next));
+        assert_eq!(l.hit(Point(700., cy + 100.)), Some(Next));
+        assert_eq!(l.hit(Point(30., 560.)), None);
+        assert_eq!(l.hit(Point(400., cy)), None);
         assert!(l.edge(Point(400., cy)).is_none());
         assert!(l.edge(Point(30., 40.)).is_none());
         let one = Layout {
@@ -917,7 +1000,13 @@ mod tests {
             ..l
         };
         assert!(one.edge(Point(30., cy)).is_none());
+        let side = Layout { left: 220., ..l };
+        assert_eq!(side.edge_hit(Point(100., cy)), None);
+        assert_eq!(side.edge_hit(Point(270., cy)), Some(Prev));
         let full = Layout { full: true, ..l };
+        assert!(full.fullscreen_exit(Point(400., 300.)).is_none());
+        assert!(l.fullscreen_exit(Point(770., 30.)).is_none());
+        assert_eq!(full.hit(Point(770., 30.)), Some(Full));
         assert_eq!(full.hit(Point(30., 300.)), Some(Prev));
         assert_eq!(full.hit(Point(770., 300.)), Some(Next));
     }

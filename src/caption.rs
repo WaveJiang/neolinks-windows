@@ -28,6 +28,7 @@ const CLOSE_PRESSED: u32 = 0xb3261a;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptionAction {
+    Fullscreen,
     Minimize,
     Maximize,
     Restore,
@@ -86,12 +87,13 @@ pub struct CaptionLayout {
     #[cfg_attr(not(test), allow(dead_code))]
     pub dims: Option<Rect>,
     pub index: Option<Rect>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub zoom: Option<Rect>,
-    pub buttons: [CaptionButton; 3],
+    pub buttons: [CaptionButton; 4],
 }
 
-pub fn buttons(w: f32, zoomed: bool) -> [CaptionButton; 3] {
-    let left = w - BUTTON_WIDTH * 3.;
+pub fn buttons(w: f32, zoomed: bool) -> [CaptionButton; 4] {
+    let left = w - BUTTON_WIDTH * 4.;
     let make = |index: usize, action: CaptionAction| CaptionButton {
         action,
         rect: Rect {
@@ -102,16 +104,17 @@ pub fn buttons(w: f32, zoomed: bool) -> [CaptionButton; 3] {
         },
     };
     [
-        make(0, CaptionAction::Minimize),
+        make(0, CaptionAction::Fullscreen),
+        make(1, CaptionAction::Minimize),
         make(
-            1,
+            2,
             if zoomed {
                 CaptionAction::Restore
             } else {
                 CaptionAction::Maximize
             },
         ),
-        make(2, CaptionAction::Close),
+        make(3, CaptionAction::Close),
     ]
 }
 
@@ -152,7 +155,7 @@ pub fn layout(w: f32, zoomed: bool, metrics: CaptionMetrics) -> CaptionLayout {
         height: LOGO_SIZE,
     };
     let title_x = LOGO_LEFT + LOGO_SIZE + CONTENT_GAP;
-    let content_right = (w - BUTTON_WIDTH * 3. - RIGHT_PAD).max(title_x);
+    let content_right = (w - BUTTON_WIDTH * 4. - RIGHT_PAD).max(title_x);
     let available = (content_right - title_x).max(0.);
     let dims_width = metrics.dims.filter(|v| v.is_finite() && *v > 0.);
     let index_width = metrics.index.filter(|v| v.is_finite() && *v > 0.);
@@ -330,6 +333,14 @@ unsafe fn glyph(painter: &Painter, button: CaptionButton, color: u32, dpi: f32) 
         painter.caption_line(align(x1), align(y1), align(x2), align(y2), color, stroke);
     };
     match button.action {
+        CaptionAction::Fullscreen => {
+            // Four corner strokes distinguish borderless fullscreen from maximize.
+            let (l, t, r, b) = (cx - 5., cy - 5., cx + 5., cy + 5.);
+            for (x, y, dx, dy) in [(l,t,3.,3.),(r,t,-3.,3.),(l,b,3.,-3.),(r,b,-3.,-3.)] {
+                line(x, y, x + dx, y);
+                line(x, y, x, y + dy);
+            }
+        }
         CaptionAction::Minimize => {
             line(cx - 4.5, cy + 1.5, cx + 4.5, cy + 1.5);
         }
@@ -381,14 +392,6 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let index_label = index_text(index, total);
-    let zoom_text = if m.error {
-        Some("—".to_string())
-    } else if m.pixels.is_some() {
-        Some(format!("{}%", (m.view.scale() * 100.).round() as u32))
-    } else {
-        None
-    };
-
     let file_width = if file.is_empty() {
         76.
     } else {
@@ -396,9 +399,6 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
     };
     let index_width = index_text(total.saturating_sub(1), total)
         .map(|s| painter.measure_text(&s, paint::CAPTION_INFO_FONT));
-    let zoom_text_width = zoom_text
-        .as_ref()
-        .map(|s| painter.measure_text(s, paint::CAPTION_INFO_FONT));
     let caption = layout(
         l.w,
         m.zoomed,
@@ -406,7 +406,7 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
             file: file_width,
             dims: None,
             index: index_width,
-            zoom: zoom_text.is_some(),
+            zoom: false,
         },
     );
 
@@ -451,24 +451,6 @@ pub(crate) unsafe fn draw(painter: &mut Painter, m: &Model, l: Layout, palette: 
             );
         }
     }
-    if let (Some(rect), Some(text)) = (caption.zoom, zoom_text.as_deref()) {
-        let text_width = zoom_text_width.unwrap_or(0.);
-        let offset = (rect.width - text_width).max(0.);
-        let x = rect.x + offset;
-        let available = (rect.width - offset).max(0.);
-        if available > 0.5 {
-            painter.caption_text(
-                text,
-                x,
-                rect.y,
-                available,
-                rect.height,
-                paint::CAPTION_INFO_FONT,
-                colors.muted,
-            );
-        }
-    }
-
     for button in caption.buttons {
         let hovered = m.caption.hover == Some(button.action);
         let pressed = hovered && m.caption.pressed == Some(button.action);
@@ -522,7 +504,7 @@ mod tests {
             assert_eq!(b.rect.width, 36.);
             assert!(b.rect.width / b.rect.height < 1.5);
         }
-        assert_eq!(bs[0].rect.x, 800. - 108.);
+        assert_eq!(bs[0].rect.x, 800. - 144.);
         for pair in bs.windows(2) {
             assert_eq!(pair[0].rect.right(), pair[1].rect.x);
         }
@@ -534,17 +516,18 @@ mod tests {
             for w in [560., 430.] {
                 for zoomed in [false, true] {
                     let bs = buttons(w, zoomed);
-                    assert_eq!(bs[0].action, CaptionAction::Minimize);
+                    assert_eq!(bs[0].action, CaptionAction::Fullscreen);
+                    assert_eq!(bs[1].action, CaptionAction::Minimize);
                     assert_eq!(
-                        bs[1].action,
+                        bs[2].action,
                         if zoomed {
                             CaptionAction::Restore
                         } else {
                             CaptionAction::Maximize
                         }
                     );
-                    assert_eq!(bs[2].action, CaptionAction::Close);
-                    assert!((bs[2].rect.right() - w).abs() < 0.001);
+                    assert_eq!(bs[3].action, CaptionAction::Close);
+                    assert!((bs[3].rect.right() - w).abs() < 0.001);
                     for b in bs {
                         assert!(b.rect.x >= 0. && b.rect.right() <= w);
                         let c = b.rect.center();
@@ -585,7 +568,7 @@ mod tests {
 
         // Minimum width drops only the dimensions first; filename keeps its
         // comfortable width while the index and fixed zoom slot remain.
-        let compact = layout(430., false, metrics);
+        let compact = layout(466., false, metrics);
         assert!(compact.dims.is_none());
         let ci = compact.index.unwrap();
         let cz = compact.zoom.unwrap();
@@ -596,7 +579,7 @@ mod tests {
         assert_no_overlap(cz, compact.buttons[0].rect);
 
         // Squeezed further: zoom yields too, the index stays with the name.
-        let narrow = layout(340., false, metrics);
+        let narrow = layout(376., false, metrics);
         assert!(narrow.dims.is_none());
         assert!(narrow.zoom.is_none());
         let ni = narrow.index.unwrap();
@@ -604,10 +587,10 @@ mod tests {
         assert_no_overlap(narrow.title, ni);
         assert_no_overlap(ni, narrow.buttons[0].rect);
         assert_no_overlap(narrow.logo, narrow.title);
-        assert!((narrow.buttons[2].rect.right() - 340.).abs() < 0.001);
+        assert!((narrow.buttons[3].rect.right() - 376.).abs() < 0.001);
 
         // Very narrow test window still keeps the index and all controls.
-        let tiny = layout(300., false, metrics);
+        let tiny = layout(336., false, metrics);
         assert!(tiny.dims.is_none());
         assert!(tiny.zoom.is_none());
         let ti = tiny.index.unwrap();
@@ -617,8 +600,8 @@ mod tests {
         assert_no_overlap(tiny.title, ti);
         assert_no_overlap(ti, tiny.buttons[0].rect);
         for b in tiny.buttons {
-            assert!(b.rect.x >= 0. && b.rect.right() <= 300.);
-            assert_eq!(button_at(300., false, b.rect.center()), Some(b.action));
+            assert!(b.rect.x >= 0. && b.rect.right() <= 336.);
+            assert_eq!(button_at(336., false, b.rect.center()), Some(b.action));
         }
     }
 
@@ -641,7 +624,7 @@ mod tests {
         assert!(dims.x >= l.title.right() + ITEM_GAP - 0.001);
         assert!(index.x >= dims.right() + ITEM_GAP - 0.001);
         assert!(zoom.x >= index.right() + ITEM_GAP - 0.001);
-        assert!(zoom.right() <= 560. - BUTTON_WIDTH * 3. - RIGHT_PAD + 0.001);
+        assert!(zoom.right() <= 560. - BUTTON_WIDTH * 4. - RIGHT_PAD + 0.001);
 
         // When space tightens the dimensions yield before filename or index.
         let compact = layout(350., false, m);
@@ -724,9 +707,11 @@ mod tests {
 
     #[test]
     fn caption_hit_region_stays_inside_header() {
+        let full_x = 560. - BUTTON_WIDTH * 3.5;
         let max_x = 560. - BUTTON_WIDTH * 1.5;
         let min_x = 560. - BUTTON_WIDTH * 2.5;
         let close_x = 560. - BUTTON_WIDTH / 2.;
+        assert_eq!(button_at(560., false, Point(full_x, 0.)), Some(CaptionAction::Fullscreen));
         let p = Point(max_x, HEIGHT / 2.);
         assert_eq!(button_at(560., false, p), Some(CaptionAction::Maximize));
         assert_eq!(button_at(560., true, p), Some(CaptionAction::Restore));

@@ -22,7 +22,7 @@ if (!$cert -or $cert.NotBefore -gt $now -or $cert.NotAfter -le $now -or !$cert.V
 if ($CheckOnly) { return }
 $file = (Get-Item -LiteralPath $Path -ErrorAction Stop).FullName
 # /sha1 selects a certificate by thumbprint. Both the file and RFC 3161 timestamp use SHA-256.
-& $tool sign /s My /sha1 $CertificateThumbprint /fd SHA256 /tr 'http://timestamp.digicert.com' /td SHA256 /d 'NeoLinks Windows' $file
+& $tool sign /s My /sha1 $CertificateThumbprint /fd SHA256 /tr 'http://timestamp.digicert.com' /td SHA256 /d 'NeoLinks' $file
 if ($LASTEXITCODE -ne 0) { throw 'Code signing or timestamping failed.' }
 & $tool verify /pa /all /tw $file
 if ($LASTEXITCODE -ne 0) { throw 'Windows signature verification failed.' }

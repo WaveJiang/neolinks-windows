@@ -1,4 +1,4 @@
-//! Manual updates. Only a verified manifest can identify a candidate, and only a
+//! Background and manual update checks. Only a verified manifest can identify a candidate, and only a
 //! second affirmative user action can start the verified setup program.
 mod http;
 mod verify;
@@ -26,10 +26,25 @@ pub(super) const READY: u32 = WM_APP + 20;
 // Poll as a fallback if a nested Windows message loop delays the notification.
 pub(super) const TIMER: usize = 14;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const AUTO_CHECK_INTERVAL: u64 = 3600;
+fn now_seconds() -> Option<u64> { SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|t| t.as_secs()) }
+fn check_stamp() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p| p.join("NeoLinks/WindowsViewer/update-last-check.txt"))
+}
+fn auto_due(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|t| t > now || now - t >= AUTO_CHECK_INTERVAL)
+}
+fn remember_checked() {
+    if let (Some(path), Some(now)) = (check_stamp(), now_seconds()) {
+        if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+        let _ = fs::write(path, now.to_string());
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Updater {
     pending: Option<Receiver<Result<Reply, Failure>>>,
+    interactive: bool,
     pub notice: Option<&'static str>,
 }
 
@@ -168,6 +183,7 @@ unsafe fn start(
     hwnd: HWND,
     cell: &RefCell<App>,
     message: [&'static str; 2],
+    interactive: bool,
     work: impl FnOnce() -> Result<Reply, Failure> + Send + 'static,
 ) {
     let (tx, rx) = mpsc::channel();
@@ -175,10 +191,16 @@ unsafe fn start(
         let mut app = cell.borrow_mut();
         let m = &mut app.m;
         if m.updates.pending.is_some() {
+            if interactive && !m.updates.interactive {
+                m.updates.interactive = true;
+                m.updates.notice = Some(message[m.lang]);
+                redraw(hwnd);
+            }
             return;
         }
         m.updates.pending = Some(rx);
-        m.updates.notice = Some(message[m.lang]);
+        m.updates.interactive = interactive;
+        m.updates.notice = interactive.then_some(message[m.lang]);
     }
     redraw(hwnd);
     SetTimer(Some(hwnd), TIMER, 250, None);
@@ -197,12 +219,22 @@ unsafe fn start(
 }
 
 pub(super) unsafe fn check(hwnd: HWND, cell: &RefCell<App>) {
-    start(hwnd, cell, UPDATE_CHECKING, check_release);
+    start(hwnd, cell, UPDATE_CHECKING, true, check_release);
+}
+
+pub(super) unsafe fn check_automatically(hwnd: HWND, cell: &RefCell<App>) {
+    let last = check_stamp().and_then(|p| fs::read_to_string(p).ok()).and_then(|s| s.trim().parse().ok());
+    if now_seconds().is_some_and(|now| auto_due(last, now)) {
+        start(hwnd, cell, UPDATE_CHECKING, false, check_release);
+    }
+}
+fn show_result(interactive: bool, reply: &Result<Reply, Failure>) -> bool {
+    interactive || matches!(reply, Ok(Reply::Offer(_) | Reply::Downloaded(_)))
 }
 
 fn details(release: &Release, lang: usize) -> String {
     let mut text = format!(
-        "NeoLinks Windows    {CURRENT} → {}    ({:.1} MiB)",
+        "NeoLinks    {CURRENT} → {}    ({:.1} MiB)",
         release.version,
         release.size as f64 / 1048576.
     );
@@ -215,7 +247,7 @@ fn details(release: &Release, lang: usize) -> String {
 
 pub(super) unsafe fn complete(hwnd: HWND, cell: &RefCell<App>) {
     // No message payload is interpreted as an address, path or installer command.
-    let (lang, reply) = {
+    let (lang, interactive, reply) = {
         let Ok(mut app) = cell.try_borrow_mut() else {
             return;
         };
@@ -229,11 +261,16 @@ pub(super) unsafe fn complete(hwnd: HWND, cell: &RefCell<App>) {
             Err(TryRecvError::Disconnected) => Err(Failure::Network),
             Ok(result) => result,
         };
+        let interactive = m.updates.interactive;
         m.updates = Updater::default();
         let _ = KillTimer(Some(hwnd), TIMER);
-        (m.lang, result)
+        (m.lang, interactive, result)
     };
     redraw(hwnd);
+    if matches!(&reply, Ok(Reply::Current | Reply::Offer(_))) { remember_checked(); }
+    // On startup, current versions and network/errors are silent; a verified
+    // newer release is the only automatic prompt. The manual entry always reports.
+    if !show_result(interactive, &reply) { return; }
     let title = HSTRING::from(UPDATE_CHECK[lang]);
     let confirm = |text: String| {
         MessageBoxW(
@@ -253,7 +290,7 @@ pub(super) unsafe fn complete(hwnd: HWND, cell: &RefCell<App>) {
     };
     match reply {
         Ok(Reply::Current) => {
-            let info = format!("NeoLinks Windows {CURRENT}\n\n{}", UPDATE_CURRENT[lang]);
+            let info = format!("NeoLinks {CURRENT}\n\n{}", UPDATE_CURRENT[lang]);
             MessageBoxW(
                 Some(hwnd),
                 &HSTRING::from(info),
@@ -264,7 +301,7 @@ pub(super) unsafe fn complete(hwnd: HWND, cell: &RefCell<App>) {
         Ok(Reply::Offer(release)) => {
             let prompt = format!("{}\n\n{}", details(&release, lang), UPDATE_OFFER[lang]);
             if confirm(prompt) {
-                start(hwnd, cell, UPDATE_DOWNLOADING, move || {
+                start(hwnd, cell, UPDATE_DOWNLOADING, true, move || {
                     Setup::download(release)
                 });
             }
@@ -293,6 +330,20 @@ pub(super) unsafe fn complete(hwnd: HWND, cell: &RefCell<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_check_cadence_and_silent_results() {
+        assert!(auto_due(None, 20));
+        assert!(!auto_due(Some(10), 3609));
+        assert!(auto_due(Some(10), 3610));
+        assert!(auto_due(Some(500), 300));
+        for result in [Ok(Reply::Current), Err(Failure::Network), Err(Failure::Invalid), Err(Failure::Disk)] {
+            assert!(!show_result(false, &result));
+            assert!(show_result(true, &result));
+        }
+        let release = Release::parse(include_bytes!("../docs/windows-x64.txt")).unwrap();
+        assert!(show_result(false, &Ok(Reply::Offer(release))));
+    }
 
     #[test]
     fn rejects_invalid_bytes_before_writing() {

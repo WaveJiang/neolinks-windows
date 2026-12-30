@@ -45,13 +45,12 @@ try {
     if ($LASTEXITCODE) { throw 'Installer compilation or uninstaller signing failed' }
     $setup = Join-Path $stage "NeoLinks-Windows-Setup-x64-$version.exe"
     $artifacts = @($setup)
-    if ($Sign) {
-        & $signer @options -Path $setup
-        $zip = Join-Path $stage "NeoLinks-Windows-x64-$version.zip"
-        $paths = $files | ForEach-Object { Join-Path $stage $_ }
-        Compress-Archive -LiteralPath $paths -DestinationPath $zip -Force
-        $artifacts += $zip
-    }
+    if ($Sign) { & $signer @options -Path $setup }
+    # Both distribution forms must contain exactly the same tested executable.
+    $zip = Join-Path $stage "NeoLinks-Windows-x64-$version.zip"
+    $paths = $files | ForEach-Object { Join-Path $stage $_ }
+    Compress-Archive -LiteralPath $paths -DestinationPath $zip -Force
+    $artifacts += $zip
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     foreach ($artifact in $artifacts) {
         $name = Split-Path -Leaf $artifact

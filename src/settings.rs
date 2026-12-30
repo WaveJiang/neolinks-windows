@@ -6,7 +6,7 @@ use windows::{
     Win32::{
         Foundation::{ERROR_SUCCESS, HWND, POINT},
         System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
-        UI::WindowsAndMessaging::*,
+        UI::{Controls::{TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDCBF_CLOSE_BUTTON}, WindowsAndMessaging::*},
     },
 };
 
@@ -15,7 +15,6 @@ const LIGHT: usize = 2;
 const DARK: usize = 3;
 const ABOUT: usize = 4;
 const INFO: usize = 5;
-const ANDROID: usize = 6;
 const UPDATE: usize = 7;
 const ANDROID_URL: &str = "https://neolinks.top/#download";
 
@@ -59,7 +58,6 @@ impl ThemePreference {
 pub enum Command {
     Theme(ThemePreference),
     About,
-    Android,
     Update,
     Info,
 }
@@ -334,7 +332,6 @@ pub unsafe fn popup(
         .is_ok();
     let ready = attached
         && AppendMenuW(menu, MF_STRING, UPDATE, &HSTRING::from(strings::UPDATE_CHECK[lang])).is_ok()
-        && AppendMenuW(menu, MF_STRING, ANDROID, &HSTRING::from(strings::ANDROID_LINK[lang])).is_ok()
         && AppendMenuW(
             menu,
             MF_STRING,
@@ -366,7 +363,6 @@ pub unsafe fn popup(
         LIGHT => Some(Command::Theme(ThemePreference::Light)),
         DARK => Some(Command::Theme(ThemePreference::Dark)),
         ABOUT => Some(Command::About),
-        ANDROID => Some(Command::Android),
         UPDATE => Some(Command::Update),
         INFO => Some(Command::Info),
         _ => None,
@@ -384,19 +380,46 @@ pub unsafe fn open_android(hwnd: HWND, lang: usize) {
     }
 }
 
-pub unsafe fn about(hwnd: HWND, lang: usize) {
-    let message = format!(
-        "NeoLinks\n{}\n{} {}\n\nhttps://wavejiang.github.io/neolinks-windows/",
-        strings::ABOUT_DESCRIPTION[lang],
-        strings::VERSION[lang],
-        env!("CARGO_PKG_VERSION")
-    );
-    MessageBoxW(
-        Some(hwnd),
-        &HSTRING::from(message),
-        &HSTRING::from(strings::ABOUT[lang]),
-        MB_OK | MB_ICONINFORMATION,
-    );
+/// Returns true when the user requests a manual update check from About.
+pub unsafe fn about(hwnd: HWND, lang: usize) -> bool {
+    let title = HSTRING::from(strings::ABOUT[lang]);
+    let content = HSTRING::from(format!("{}\n{} {}", strings::ABOUT_DESCRIPTION[lang], strings::VERSION[lang], env!("CARGO_PKG_VERSION")));
+    let android = HSTRING::from(strings::ANDROID_LINK[lang]);
+    let update = HSTRING::from(strings::UPDATE_CHECK[lang]);
+    let website = HSTRING::from(strings::ABOUT_WEBSITE[lang]);
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: 100, pszButtonText: PCWSTR(update.as_ptr()) },
+        TASKDIALOG_BUTTON { nButtonID: 101, pszButtonText: PCWSTR(website.as_ptr()) },
+        TASKDIALOG_BUTTON { nButtonID: 102, pszButtonText: PCWSTR(android.as_ptr()) },
+    ];
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: hwnd,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        dwCommonButtons: TDCBF_CLOSE_BUTTON,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        pszMainInstruction: w!("NeoLinks"),
+        pszContent: PCWSTR(content.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: 8, // IDCLOSE
+        ..Default::default()
+    };
+    let mut chosen = 0;
+    if TaskDialogIndirect(&config, Some(&mut chosen), None, None).is_ok() {
+        match chosen {
+            100 => return true,
+            101 => { let _ = windows::Win32::UI::Shell::ShellExecuteW(Some(hwnd), w!("open"), w!("https://wavejiang.github.io/neolinks-windows/"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
+            102 => open_android(hwnd, lang),
+            _ => {}
+        }
+    } else {
+        let text = HSTRING::from(format!("NeoLinks\n{}\n\n{}\n{}", content.to_string_lossy(), strings::ANDROID_LINK[lang], ANDROID_URL));
+        if MessageBoxW(Some(hwnd), &text, &title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION) == IDYES {
+            open_android(hwnd, lang);
+        }
+    }
+    false
 }
 
 #[cfg(test)]
