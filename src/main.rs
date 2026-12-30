@@ -21,6 +21,7 @@ mod playback;
 mod settings;
 mod shell_integration;
 mod single_window;
+mod timers;
 mod uia;
 mod update;
 mod view;
@@ -43,6 +44,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+use timers::*;
 use view::*;
 use windows::{
     core::{w, Result, BOOL, HSTRING, PCWSTR},
@@ -86,22 +88,7 @@ const TOGGLE: u32 = WM_APP + 3;
 const APP_MENU: u32 = WM_APP + 14;
 const PHOTO_MENU: u32 = WM_APP + 15;
 const SORT_MENU: u32 = WM_APP + 17;
-const TIP: usize = 1;
-const SLOW: usize = 2;
-const HOLD: usize = 3;
-const NOTICE: usize = 4;
-const CHROME: usize = 5;
-const FADE: usize = 6;
-const LIVE_BADGE: usize = 7;
-const ANIM: usize = 9;
-const INFO_SLOW: usize = 10;
-const FILE_NOTICE: usize = 11;
-const SORT_SLOW: usize = 12;
-const SLIDESHOW: usize = 15;
-const SLIDESHOW_INTERVAL_MS: u32 = 4000;
 const HISTORY_LIMIT: usize = 256;
-const INFO_REFRESH_DELAY: u32 = 1200;
-const HIDE_DELAY: u32 = 3000;
 const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
 const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
@@ -492,109 +479,7 @@ impl App {
                 }
                 redraw(hwnd);
             }
-            WM_TIMER => {
-                let _ = KillTimer(Some(hwnd), wp.0);
-                if wp.0 == TIP {
-                    let target = m.hover();
-                    let can_show = m.pressed.is_none()
-                        && !m.photo.active
-                        && !m.film.is_capturing()
-                        && !mouse_button_down();
-                    if let Some(delay) = m.tip.timer(target, can_show, Instant::now()) {
-                        SetTimer(Some(hwnd), TIP, delay, None);
-                    }
-                } else if wp.0 == SLOW {
-                    m.slow = m.loading;
-                } else if wp.0 == HOLD
-                    && m.hold_armed
-                    && m.photo.active
-                    && !m.photo.moved
-                    && !m.photo.long_press
-                    && !m.live.active()
-                {
-                    m.hold_armed = false;
-                    m.photo.begin_long_press();
-                    m.live.start(hwnd, true);
-                } else if wp.0 == NOTICE {
-                    m.live.failed = false;
-                } else if wp.0 == FILE_NOTICE {
-                    m.file_notice = None;
-                } else if wp.0 == SORT_SLOW {
-                    m.sort_slow = m.requested_order.is_some();
-                } else if wp.0 == CHROME {
-                    if m.chrome_mode == ChromeMode::Visible && !m.files.is_empty() && !m.error {
-                        // Idle hides even when the pointer rests over the
-                        // toolbar or filmstrip; only active interaction keeps
-                        // the controls up.
-                        let keep = m.photo.active
-                            || m.pressed.is_some()
-                            || m.film.is_capturing()
-                            || m.info.is_resizing();
-                        if keep {
-                            SetTimer(Some(hwnd), CHROME, 900, None);
-                        } else {
-                            m.set_chrome_mode(hwnd, ChromeMode::AutoHidden);
-                        }
-                    }
-                } else if wp.0 == FADE {
-                    if m.chrome_fade.step(Instant::now()) {
-                        SetTimer(Some(hwnd), FADE, 16, None);
-                    }
-                } else if wp.0 == LIVE_BADGE {
-                    if let Some(start) = m.live_badge_start {
-                        let elapsed = start.elapsed().as_secs_f32() * 1000.;
-                        m.live_badge_elapsed = elapsed.min(LIVE_BADGE_MS);
-                        if live_badge_running(elapsed) {
-                            SetTimer(Some(hwnd), LIVE_BADGE, 16, None);
-                        } else {
-                            m.live_badge_elapsed = LIVE_BADGE_MS;
-                            m.live_badge_start = None;
-                        }
-                    }
-                } else if wp.0 == ANIM {
-                    let now = Instant::now();
-                    if m.step_animations(now) {
-                        SetTimer(
-                            Some(hwnd),
-                            ANIM,
-                            if m.zoom_motion.active()
-                                || m.info.is_animating()
-                                || m.film.is_animating()
-                            {
-                                10
-                            } else {
-                                16
-                            },
-                            None,
-                        );
-                    }
-                } else if wp.0 == INFO_SLOW && m.info.promote_pending() {
-                    let l = m.layout();
-                    m.info.sync_layout(l, m.lang);
-                    m.sync_anim_timer(hwnd);
-                } else if wp.0 == SLIDESHOW && m.slideshow {
-                    let mut advanced = false;
-                    if m.files.len() > 1 && m.image_ready() && !m.live.active() {
-                        let next = (m.index + 1) % m.files.len();
-                        m.index = next;
-                        self.load(filmstrip::Follow::Center);
-                        advanced = true;
-                    }
-                    if self.m.slideshow {
-                        SetTimer(
-                            Some(hwnd),
-                            SLIDESHOW,
-                            if advanced {
-                                SLIDESHOW_INTERVAL_MS
-                            } else {
-                                1000
-                            },
-                            None,
-                        );
-                    }
-                }
-                redraw(hwnd);
-            }
+            WM_TIMER => self.on_timer(wp.0),
             WM_DROPFILES => self.library.open(photos::dropped(HDROP(wp.0 as _))),
             WM_SIZE => {
                 if wp.0 == SIZE_MINIMIZED as usize {
