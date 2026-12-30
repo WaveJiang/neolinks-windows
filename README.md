@@ -8,11 +8,11 @@
 
 本仓库是 **Windows 独立开源项目（MIT）**；Android 版本独立维护，暂未开源。
 
-[**下载安装包（Windows x64）**](https://github.com/WaveJiang/neolinks-windows/releases/download/v0.1.0/NeoLinks-Windows-Setup-x64-0.1.0.exe) · [所有版本 Releases](https://github.com/WaveJiang/neolinks-windows/releases) · [Windows 官网](https://wavejiang.github.io/neolinks-windows/)
+[**下载安装包（Windows x64）**](https://github.com/WaveJiang/neolinks-windows/releases/download/v0.1.1/NeoLinks-Windows-Setup-x64-0.1.1.exe) · [所有版本 Releases](https://github.com/WaveJiang/neolinks-windows/releases) · [Windows 官网](https://wavejiang.github.io/neolinks-windows/)
 
 ![NeoLinks 正在浏览本地照片，底部展开胶片栏](docs/readme-viewer.webp)
 
-> 截图展示最新开发版。当前公开下载为 v0.1.0 预览版，实际发布功能以 Release 说明为准。
+> 截图展示 v0.1.1 预览版。实际发布功能以 Release 说明为准。
 
 ## 关于这个项目
 
@@ -35,7 +35,7 @@ Windows 版是一套独立的原生应用，可以单独构建、安装和使用
 | `NeoLinks-Windows-x64-*.zip` | 便携版：解压后运行 `NeoLinks.exe` |
 | `*.sha256` | 对照下载文件的 SHA-256 校验值 |
 
-两种版本拥有相同的看图功能，无需管理员权限。不修改默认图片关联，卸载不会删除照片或个人偏好。当前公开 v0.1.0 为未签名预览版，Windows 可能显示未知发布者提醒。
+两种版本拥有相同的看图功能，无需管理员权限。不修改默认图片关联，卸载不会删除照片或个人偏好。当前公开 v0.1.1 为未签名预览版，Windows 可能显示未知发布者提醒。
 
 ## 主要功能
 
@@ -49,9 +49,9 @@ Windows 版是一套独立的原生应用，可以单独构建、安装和使用
 
 ## 应用内更新
 
-包含更新功能的后续版本在启动时后台检查更新（成功检查后至少间隔一小时），只在发现可信新版本时提示，不自动下载安装。也可以右击标题栏选择「检查更新…」，或从「关于 NeoLinks」进入。
+从 v0.1.1 开始，NeoLinks在启动时后台检查更新（成功检查后至少间隔一小时），只在发现可信新版本时提示，不自动下载安装。也可以右击标题栏选择「检查更新…」，或从「关于 NeoLinks」进入。
 
-下载与启动安装分别需要用户确认；更新清单经发布者公钥验签并核对安装包 SHA-256。已公开的 v0.1.0 尚不含该功能，首次升级需要手动安装未来提供更新功能的版本。详见 [发布维护指南](guide/RELEASE.md)。
+下载与启动安装分别需要用户确认；更新清单经发布者公钥验签并核对安装包 SHA-256。已公开的 v0.1.0 尚不含该功能，首次升级需要手动安装 v0.1.1，之后可使用应用内更新。详见 [发布维护指南](guide/RELEASE.md)。
 
 ## 开发与贡献
 

@@ -2,7 +2,7 @@
 
 ## 两种签名
 
-- **Windows Authenticode**：由受信任的代码签名证书验证 EXE 的发布者和完整性。需要提前申请证书；目前公开的 v0.1.0 是未签名预览版。即使签名也不能保证 SmartScreen 立刻不提示。
+- **Windows Authenticode**：由受信任的代码签名证书验证 EXE 的发布者和完整性。需要提前申请证书；当前公开的预览版未做 Windows 代码签名。即使签名也不能保证 SmartScreen 立刻不提示。
 - **更新签名**：独立的 ECDSA P-256 密钥。客户端固定公钥，对官方更新清单验真，再按文件大小、SHA-256 与 Windows 签名状态校验安装器。不能代替 Authenticode 或消除 Windows 的提示。
 
 ## Authenticode 构建
