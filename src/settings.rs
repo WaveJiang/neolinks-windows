@@ -1,6 +1,12 @@
 //! Native desktop settings menu and one local preference.
 use crate::{strings, view::Theme};
-use std::{ffi::c_void, fs, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    ffi::c_void,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 use windows::{
     core::{w, HSTRING, PCWSTR},
     Win32::{
@@ -24,6 +30,7 @@ const INFO: usize = 5;
 const UPDATE: usize = 7;
 const REGISTER_OPEN_WITH: usize = 8;
 const DEFAULT_APPS: usize = 9;
+const SINGLE_WINDOW: usize = 10;
 const ANDROID_URL: &str = "https://neolinks.top/#download";
 
 /// User's appearance choice. `System` follows the Windows app color mode;
@@ -70,6 +77,7 @@ pub enum Command {
     Info,
     RegisterOpenWith,
     DefaultApps,
+    SingleWindow,
 }
 
 fn preference_dir() -> Option<PathBuf> {
@@ -78,25 +86,77 @@ fn preference_dir() -> Option<PathBuf> {
         .map(|p| p.join("NeoLinks").join("WindowsViewer"))
 }
 
-fn preference_path() -> Option<PathBuf> {
-    preference_dir().map(|p| p.join("theme.txt"))
-}
-
-fn window_memory_path() -> Option<PathBuf> {
-    preference_dir().map(|p| p.join("window.txt"))
-}
-
-fn last_dir_path() -> Option<PathBuf> {
-    preference_dir().map(|p| p.join("last_dir.txt"))
-}
-
-fn write_preference(path: Option<PathBuf>, value: &[u8]) {
-    if let Some(p) = path {
-        if let Some(parent) = p.parent() {
-            if fs::create_dir_all(parent).is_ok() {
-                let _ = fs::write(p, value);
+/// Unified preference file (`key=value` per line). Legacy `*.txt` files are
+/// still read as fallback so existing users keep all settings, never deleted.
+fn parse_config(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            if !k.is_empty() {
+                map.insert(k.to_owned(), v.trim().to_owned());
             }
         }
+    }
+    map
+}
+
+fn config_path(dir: &Path) -> PathBuf {
+    dir.join("settings.cfg")
+}
+
+fn read_key_in(dir: &Path, key: &str, legacy_file: &str) -> Option<String> {
+    if let Ok(raw) = fs::read_to_string(config_path(dir)) {
+        if let Some(value) = parse_config(&raw).get(key) {
+            return Some(value.clone());
+        }
+    }
+    fs::read_to_string(dir.join(legacy_file))
+        .ok()
+        .map(|s| s.trim_end_matches(['\r', '\n']).trim().to_owned())
+}
+
+fn write_key_in(dir: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut map = fs::read_to_string(config_path(dir))
+        .ok()
+        .map(|raw| parse_config(&raw))
+        .unwrap_or_default();
+    map.insert(key.to_owned(), value.trim().to_owned());
+    let mut text = String::from("# NeoLinks settings\n");
+    for (k, v) in &map {
+        text.push_str(k);
+        text.push('=');
+        text.push_str(&v.replace(['\r', '\n'], " "));
+        text.push('\n');
+    }
+    let target = config_path(dir);
+    let tmp = dir.join(format!("settings.cfg.tmp-{}", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        // Same-volume rename atomically replaces the previous settings.cfg.
+        fs::rename(&tmp, &target)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn read_key(key: &str, legacy_file: &str) -> Option<String> {
+    read_key_in(&preference_dir()?, key, legacy_file)
+}
+
+fn write_key(key: &str, value: &str) {
+    if let Some(dir) = preference_dir() {
+        let _ = write_key_in(&dir, key, value);
     }
 }
 
@@ -138,15 +198,19 @@ fn parse_order(raw: &str) -> Option<crate::collection::Order> {
 }
 
 pub fn load_order() -> Option<crate::collection::Order> {
-    let path = preference_dir()?.join("sort.txt");
-    parse_order(&fs::read_to_string(path).ok()?)
+    parse_order(&read_key("sort", "sort.txt")?)
 }
 
 pub fn save_order(order: crate::collection::Order) {
-    write_preference(
-        preference_dir().map(|dir| dir.join("sort.txt")),
-        serialize_order(order).as_bytes(),
-    );
+    write_key("sort", &serialize_order(order));
+}
+
+pub fn load_single_window() -> bool {
+    read_key("single_window", "single_window.txt").is_some_and(|v| v == "1")
+}
+
+pub fn save_single_window(enabled: bool) {
+    write_key("single_window", if enabled { "1" } else { "0" });
 }
 
 /// Windows "app mode" dark flag (Settings → Personalization → Colors).
@@ -169,42 +233,29 @@ pub fn system_dark() -> bool {
 }
 
 pub fn load_preference() -> ThemePreference {
-    preference_path()
-        .and_then(|p| fs::read_to_string(p).ok())
+    read_key("theme", "theme.txt")
         .map(|s| parse_preference(&s))
         .unwrap_or_default()
 }
 
 pub fn save_preference(preference: ThemePreference) {
-    write_preference(preference_path(), preference.value().as_bytes());
+    write_key("theme", preference.value());
 }
 
 pub fn load_live_muted() -> bool {
-    preference_dir()
-        .and_then(|dir| fs::read(dir.join("live_muted.txt")).ok())
-        .is_some_and(|bytes| bytes == b"1")
+    read_key("live_muted", "live_muted.txt").is_some_and(|v| v == "1")
 }
 
 pub fn save_live_muted(muted: bool) {
-    write_preference(
-        preference_dir().map(|dir| dir.join("live_muted.txt")),
-        if muted { b"1" } else { b"0" },
-    );
+    write_key("live_muted", if muted { "1" } else { "0" });
 }
 
 pub fn load_info_width() -> Option<f32> {
-    fs::read_to_string(preference_dir()?.join("info_width.txt"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    read_key("info_width", "info_width.txt")?.parse().ok()
 }
 
 pub fn save_info_width(width: f32) {
-    write_preference(
-        preference_dir().map(|p| p.join("info_width.txt")),
-        width.to_string().as_bytes(),
-    );
+    write_key("info_width", &width.to_string());
 }
 
 /// Screen-space window rectangle (physical pixels, matching Win32 window
@@ -299,23 +350,22 @@ impl WindowMemory {
 }
 
 pub fn load_window() -> Option<WindowMemory> {
-    let raw = fs::read_to_string(window_memory_path()?).ok()?;
-    WindowMemory::parse(&raw)
+    WindowMemory::parse(&read_key("window", "window.txt")?)
 }
 
 pub fn save_window(memory: WindowMemory) {
-    write_preference(window_memory_path(), memory.serialize().as_bytes());
+    write_key("window", &memory.serialize());
 }
 
 /// Folder used by the previous Open dialog; ignored if it no longer exists.
 pub fn load_last_dir() -> Option<PathBuf> {
-    let raw = fs::read_to_string(last_dir_path()?).ok()?;
-    let dir = PathBuf::from(raw.trim_end_matches(['\r', '\n']));
+    let raw = read_key("last_dir", "last_dir.txt")?;
+    let dir = PathBuf::from(raw.trim());
     (!dir.as_os_str().is_empty() && dir.is_dir()).then_some(dir)
 }
 
 pub fn save_last_dir(dir: &std::path::Path) {
-    write_preference(last_dir_path(), dir.to_string_lossy().as_bytes());
+    write_key("last_dir", &dir.to_string_lossy());
 }
 
 /// Titlebar context menu. Keep the ordinary Alt+Space system menu intact.
@@ -326,6 +376,7 @@ pub unsafe fn popup(
     preference: ThemePreference,
     info_available: bool,
     open_with_registered: bool,
+    single_window: bool,
 ) -> Option<Command> {
     let menu = CreatePopupMenu().ok()?;
     let sub = match CreatePopupMenu() {
@@ -385,6 +436,20 @@ pub unsafe fn popup(
             DEFAULT_APPS,
             &HSTRING::from(strings::DEFAULT_APPS[lang]),
         )
+    })
+    .and_then(|_| AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null()))
+    .and_then(|_| {
+        let checked = if single_window {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        AppendMenuW(
+            sub,
+            MF_STRING | checked,
+            SINGLE_WINDOW,
+            &HSTRING::from(strings::SINGLE_WINDOW[lang]),
+        )
     });
     let info_added = !info_available
         || (AppendMenuW(
@@ -441,6 +506,7 @@ pub unsafe fn popup(
         INFO => Some(Command::Info),
         REGISTER_OPEN_WITH => Some(Command::RegisterOpenWith),
         DEFAULT_APPS => Some(Command::DefaultApps),
+        SINGLE_WINDOW => Some(Command::SingleWindow),
         _ => None,
     }
 }
@@ -657,5 +723,58 @@ mod tests {
         assert_eq!(parse_order("unknown,1"), None);
         assert_eq!(parse_order("size,maybe"), None);
         assert_eq!(parse_order(""), None);
+    }
+
+    #[test]
+    fn unified_config_writes_atomically_and_falls_back_to_legacy_txt() {
+        let dir = std::env::temp_dir().join(format!("neolinks-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("theme.txt"), "dark\r\n").unwrap();
+        fs::write(dir.join("sort.txt"), "name,0").unwrap();
+        // Legacy fallback when settings.cfg does not yet contain the key.
+        assert_eq!(
+            read_key_in(&dir, "theme", "theme.txt").as_deref(),
+            Some("dark")
+        );
+
+        write_key_in(&dir, "sort", "size,1").unwrap();
+        // Repeated writes replace settings.cfg atomically via rename (no temp left behind).
+        write_key_in(&dir, "theme", "light").unwrap();
+        write_key_in(&dir, "theme", "dark").unwrap();
+        assert_eq!(
+            read_key_in(&dir, "theme", "theme.txt").as_deref(),
+            Some("dark")
+        );
+        assert_eq!(
+            read_key_in(&dir, "sort", "sort.txt").as_deref(),
+            Some("size,1")
+        );
+        // Legacy .txt files stay intact and unmodified for safe rollback.
+        assert_eq!(
+            fs::read_to_string(dir.join("theme.txt")).unwrap(),
+            "dark\r\n"
+        );
+
+        // Values containing '=' (e.g. folder name) split only on the first '='.
+        write_key_in(&dir, "last_dir", r"C:\photos=a\b").unwrap();
+        assert_eq!(
+            read_key_in(&dir, "last_dir", "last_dir.txt").as_deref(),
+            Some(r"C:\photos=a\b")
+        );
+        assert_eq!(
+            parse_config("theme=light\ntheme=dark\n")
+                .get("theme")
+                .unwrap(),
+            "dark"
+        );
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

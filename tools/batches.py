@@ -31,6 +31,8 @@ WINDOWS_BATCHES = [
     ('所有文件', 'all', 'All files'),
     ('无法打开这张图片', 'error', 'Cannot open this image'),
     ('请检查文件是否完整、格式是否受支持，或尝试另一张图片。', 'retry', 'Check the file and format, or try another image.'),
+    ('单窗口打开（复用已有窗口）', 'single_window', 'Single window (reuse open window)'),
+    ('下次启动若已有 NeoLinks 窗口，将复用该窗口打开', 'single_window_hint', 'Future launches will reuse an open NeoLinks window'),
     ('缺少图像解码器', 'error_codec', 'Missing image decoder'),
     ('RAW / JPEG XL 需先安装对应的 Windows 编解码器扩展后重试', 'error_codec_hint', 'Install the RAW or JPEG XL codec extension in Windows, then try again'),
     ('图片尺寸过大', 'error_size', 'Image is too large'),

@@ -17,6 +17,7 @@ mod photos;
 mod playback;
 mod settings;
 mod shell_integration;
+mod single_window;
 mod update;
 mod view;
 mod viewer_menu;
@@ -2766,6 +2767,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             redraw(hwnd);
             return LRESULT(0);
         }
+        if msg == WM_COPYDATA {
+            if let Some(paths) = single_window::receive(lp) {
+                if let Ok(app) = cell.try_borrow() {
+                    app.library.open(paths);
+                }
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                redraw(hwnd);
+                return LRESULT(1);
+            }
+            return LRESULT(0);
+        }
         if msg == PHOTO_MENU {
             let pt = POINT {
                 x: lp.0 as i16 as i32,
@@ -2797,7 +2810,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let _ = ClientToScreen(hwnd, &mut pt);
             }
             let open_with = shell_integration::is_open_with_registered();
-            match settings::popup(hwnd, pt, lang, preference, info_available, open_with) {
+            match settings::popup(
+                hwnd,
+                pt,
+                lang,
+                preference,
+                info_available,
+                open_with,
+                settings::load_single_window(),
+            ) {
                 Some(settings::Command::Theme(preference)) => {
                     cell.borrow_mut().m.set_theme_preference(hwnd, preference)
                 }
@@ -2833,6 +2854,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         redraw(hwnd);
                     }
                 }
+                Some(settings::Command::SingleWindow) => {
+                    let next = !settings::load_single_window();
+                    settings::save_single_window(next);
+                    let mut app = cell.borrow_mut();
+                    app.m.file_notice = Some(strings::SINGLE_WINDOW_HINT[lang]);
+                    let _ = SetTimer(Some(hwnd), FILE_NOTICE, 2800, None);
+                    redraw(hwnd);
+                }
                 None => {}
             }
             return LRESULT(0);
@@ -2847,6 +2876,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 unsafe fn run() -> Result<()> {
+    let cli_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if settings::load_single_window()
+        && !cli_paths.is_empty()
+        && single_window::forward_to_running(&cli_paths)
+    {
+        return Ok(());
+    }
     let instance = GetModuleHandleW(None)?.into();
     let class = w!("NeoLinks.Viewer");
     let wc = WNDCLASSW {
@@ -2946,9 +2982,7 @@ unsafe fn run() -> Result<()> {
     }
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, &app as *const _ as isize);
     DragAcceptFiles(hwnd, true);
-    app.borrow()
-        .library
-        .open(std::env::args_os().skip(1).map(PathBuf::from).collect());
+    app.borrow().library.open(cli_paths);
     let _ = ShowWindow(
         hwnd,
         if saved_window.is_some_and(|memory| memory.maximized) {
