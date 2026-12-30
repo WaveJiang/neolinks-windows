@@ -3,7 +3,10 @@
 use crate::{motion::Clip, photos::Pixels};
 use std::{
     ptr::null_mut,
-    sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -66,17 +69,25 @@ impl Player {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        match session.events.try_recv() {
-            Ok(Event::Picture(frame)) => {
-                self.serial += 1;
-                self.frame = Some(frame);
+        // Collapse bursts of posted FRAME messages into the newest frame, and
+        // apply terminal state transitions in the same tick.
+        loop {
+            match session.events.try_recv() {
+                Ok(Event::Picture(frame)) => {
+                    self.serial += 1;
+                    self.frame = Some(frame);
+                }
+                Ok(Event::End) => {
+                    self.stop();
+                    break;
+                }
+                Ok(Event::Failed) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.stop();
+                    self.failed = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
             }
-            Ok(Event::End) => self.stop(),
-            Ok(Event::Failed) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.stop();
-                self.failed = true;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
 }
@@ -126,17 +137,40 @@ impl Session {
     }
 }
 
-fn with_media<T>(task: impl FnOnce() -> Result<T>) -> Result<T> {
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let result = MFStartup(MF_VERSION, MFSTARTUP_FULL).and_then(|_| {
-            let r = task();
-            let _ = MFShutdown();
-            r
-        });
-        CoUninitialize();
-        result
+// Process-wide Media Foundation reference count: overlapping or back-to-back
+// Live sessions share one MF runtime and never tear it down underneath a peer.
+static MF_REFS: Mutex<usize> = Mutex::new(0);
+struct MediaGuard;
+
+impl MediaGuard {
+    fn acquire() -> Result<Self> {
+        let mut refs = MF_REFS.lock().unwrap_or_else(|e| e.into_inner());
+        if *refs == 0 {
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
+        }
+        *refs += 1;
+        Ok(Self)
     }
+}
+impl Drop for MediaGuard {
+    fn drop(&mut self) {
+        let mut refs = MF_REFS.lock().unwrap_or_else(|e| e.into_inner());
+        if *refs > 1 {
+            *refs -= 1;
+        } else {
+            unsafe {
+                let _ = MFShutdown();
+            }
+            *refs = 0;
+        }
+    }
+}
+
+fn with_media<T>(task: impl FnOnce() -> Result<T>) -> Result<T> {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+    let result = MediaGuard::acquire().and_then(|_guard| task());
+    unsafe { CoUninitialize() };
+    result
 }
 
 unsafe fn reader(stream: &IStream, track: u32) -> Result<IMFSourceReader> {
@@ -186,74 +220,135 @@ unsafe fn sample(source: &IMFSourceReader, track: u32) -> Result<Option<(IMFSamp
     Err(E_FAIL.into())
 }
 
-// Keep the lock alive only while the owned copy is made.
-unsafe fn copy_bytes(buf: &IMFMediaBuffer, limit: usize) -> Result<Vec<u8>> {
+// Run `f` with a locked linear buffer and always unlock afterwards, avoiding
+// an extra whole-buffer allocation for PCM chunks and strided video frames.
+unsafe fn with_locked<R>(
+    buf: &IMFMediaBuffer,
+    limit: usize,
+    f: impl FnOnce(&[u8]) -> Result<R>,
+) -> Result<R> {
     let (mut ptr, mut len) = (null_mut(), 0);
     buf.Lock(&mut ptr, None, Some(&mut len))?;
-    let data = if ptr.is_null() || len as usize > limit {
+    let result = if ptr.is_null() || len as usize > limit {
         Err(E_FAIL.into())
     } else {
-        Ok(std::slice::from_raw_parts(ptr, len as usize).to_vec())
+        f(std::slice::from_raw_parts(ptr, len as usize))
     };
     buf.Unlock()?;
-    data
+    result
 }
 
-unsafe fn frame(source: &IMFSourceReader, sample: &IMFSample) -> Result<Frame> {
-    let ty = source.GetCurrentMediaType(VIDEO)?;
-    let size = ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
-    let (w, h) = ((size >> 32) as u32, size as u32);
-    if w == 0 || h == 0 || w.max(h) > 8192 || u64::from(w) * u64::from(h) > 34_000_000 {
-        return Err(E_FAIL.into());
+#[cfg(test)]
+unsafe fn copy_bytes(buf: &IMFMediaBuffer, limit: usize) -> Result<Vec<u8>> {
+    with_locked(buf, limit, |bytes| Ok(bytes.to_vec()))
+}
+
+/// Pure strided row copy (bottom-up when `stride < 0`). Returns false on size mismatch.
+fn copy_strided_rows(
+    src: &[u8],
+    row: usize,
+    h: usize,
+    pitch: usize,
+    negative_stride: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    if row == 0 || h == 0 || pitch < row || pitch.checked_mul(h).is_none_or(|n| n > src.len()) {
+        return false;
     }
-    let rotation = ty
-        .GetUINT32(&MF_MT_VIDEO_ROTATION)
-        .or_else(|_| {
-            source
-                .GetNativeMediaType(VIDEO, 0)?
-                .GetUINT32(&MF_MT_VIDEO_ROTATION)
-        })
-        .unwrap_or(0);
-    let turns = ((rotation / 90) % 4) as u8;
-    let row = (w * 4) as usize;
-    let buf = sample.ConvertToContiguousBuffer()?;
-    let mut data = Vec::with_capacity(row * h as usize);
-    if let Ok(surface) = buf.cast::<IMF2DBuffer2>() {
-        let (mut top, mut stride, mut first, mut len) = (null_mut(), 0, null_mut(), 0);
-        surface.Lock2DSize(
-            MF2DBuffer_LockFlags_Read,
-            &mut top,
-            &mut stride,
-            &mut first,
-            &mut len,
-        )?;
-        for y in 0..h {
-            let start = (top as i128 - first as i128) + y as i128 * stride as i128;
-            if first.is_null() || start < 0 || start + row as i128 > len as i128 {
-                break;
-            }
-            data.extend_from_slice(std::slice::from_raw_parts(first.add(start as usize), row));
-        }
-        surface.Unlock2D()?;
-    } else {
-        let stride = ty.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(w * 4) as i32;
-        let pitch = stride.unsigned_abs() as usize;
-        let src = copy_bytes(&buf, 160 * 1024 * 1024)?;
-        if pitch < row || pitch * h as usize > src.len() {
+    for y in 0..h {
+        let line = if negative_stride { h - 1 - y } else { y };
+        let offset = line * pitch;
+        out.extend_from_slice(&src[offset..offset + row]);
+    }
+    true
+}
+
+// Media type geometry and stride do not change per frame; query them once per
+// source reader instead of calling GetCurrentMediaType on every 30/60fps frame.
+struct VideoFormat {
+    w: u32,
+    h: u32,
+    row: usize,
+    stride: i32,
+    turns: u8,
+}
+
+impl VideoFormat {
+    unsafe fn of(source: &IMFSourceReader) -> Result<Self> {
+        let ty = source.GetCurrentMediaType(VIDEO)?;
+        let size = ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let (w, h) = ((size >> 32) as u32, size as u32);
+        if w == 0 || h == 0 || w.max(h) > 8192 || u64::from(w) * u64::from(h) > 34_000_000 {
             return Err(E_FAIL.into());
         }
-        for y in 0..h {
-            let offset = if stride < 0 { h - 1 - y } else { y } as usize * pitch;
-            data.extend_from_slice(&src[offset..offset + row]);
+        let rotation = ty
+            .GetUINT32(&MF_MT_VIDEO_ROTATION)
+            .or_else(|_| {
+                source
+                    .GetNativeMediaType(VIDEO, 0)?
+                    .GetUINT32(&MF_MT_VIDEO_ROTATION)
+            })
+            .unwrap_or(0);
+        Ok(Self {
+            w,
+            h,
+            row: (w * 4) as usize,
+            stride: ty.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(w * 4) as i32,
+            turns: ((rotation / 90) % 4) as u8,
+        })
+    }
+
+    unsafe fn read(&self, sample: &IMFSample) -> Result<Frame> {
+        let (w, h, row) = (self.w, self.h, self.row);
+        let buf = sample.ConvertToContiguousBuffer()?;
+        let mut data = Vec::with_capacity(row * h as usize);
+        if let Ok(surface) = buf.cast::<IMF2DBuffer2>() {
+            let (mut top, mut stride, mut first, mut len) = (null_mut(), 0, null_mut(), 0);
+            surface.Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut top,
+                &mut stride,
+                &mut first,
+                &mut len,
+            )?;
+            for y in 0..h {
+                let start = (top as i128 - first as i128) + y as i128 * stride as i128;
+                if first.is_null() || start < 0 || start + row as i128 > len as i128 {
+                    break;
+                }
+                data.extend_from_slice(std::slice::from_raw_parts(first.add(start as usize), row));
+            }
+            surface.Unlock2D()?;
+        } else {
+            let pitch = self.stride.unsigned_abs() as usize;
+            let (row, h, stride) = (row, h as usize, self.stride);
+            let copied = with_locked(&buf, 160 * 1024 * 1024, |bytes| {
+                Ok(copy_strided_rows(
+                    bytes,
+                    row,
+                    h,
+                    pitch,
+                    stride < 0,
+                    &mut data,
+                ))
+            })?;
+            if !copied {
+                return Err(E_FAIL.into());
+            }
         }
+        if data.len() != row * h as usize {
+            return Err(E_FAIL.into());
+        }
+        Ok(Frame {
+            pixels: Pixels { w, h, data },
+            turns: self.turns,
+        })
     }
-    if data.len() != row * h as usize {
-        return Err(E_FAIL.into());
-    }
-    Ok(Frame {
-        pixels: Pixels { w, h, data },
-        turns,
-    })
+}
+
+#[cfg(test)]
+unsafe fn frame(source: &IMFSourceReader, sample: &IMFSample) -> Result<Frame> {
+    VideoFormat::of(source)?.read(sample)
 }
 
 // Short clips fit in one PCM buffer. Keep its address and header stable until
@@ -299,11 +394,12 @@ impl Sound {
             if !control.refresh() {
                 return Err(E_ABORT.into());
             }
-            let part = copy_bytes(
-                &s.ConvertToContiguousBuffer()?,
-                16 * 1024 * 1024 - output.pcm.len(),
-            )?;
-            output.pcm.extend_from_slice(&part);
+            let buffer = s.ConvertToContiguousBuffer()?;
+            let remaining = (16 * 1024 * 1024usize).saturating_sub(output.pcm.len());
+            with_locked(&buffer, remaining, |bytes| {
+                output.pcm.extend_from_slice(bytes);
+                Ok(())
+            })?;
         }
         if output.pcm.is_empty() || rate == 0 || block == 0 {
             return Err(E_FAIL.into());
@@ -400,8 +496,9 @@ unsafe fn play(
     let stream = SHCreateMemStream(Some(data)).ok_or(E_FAIL)?;
     let audio = stream.Clone().ok();
     let source = reader(&stream, VIDEO)?;
+    let format = VideoFormat::of(&source)?;
     let (first, origin) = sample(&source, VIDEO)?.ok_or(E_FAIL)?;
-    let initial = frame(&source, &first)?;
+    let initial = format.read(&first)?;
     let mut sound = audio.and_then(|s| Sound::prepare(&s, &mut control).ok());
     if !send(initial) || !control.refresh() {
         return Ok(());
@@ -417,7 +514,7 @@ unsafe fn play(
             return Ok(());
         }
         end = pts.saturating_add(s.GetSampleDuration().unwrap_or(333_333));
-        let image = frame(&source, &s)?;
+        let image = format.read(&s)?;
         if !control.wait(clock, pts, &mut sound) || !send(image) {
             return Ok(());
         }
@@ -494,6 +591,55 @@ mod tests {
         assert!(player.muted && !player.active());
         assert!(!control.refresh());
     }
+    #[test]
+    fn strided_row_copy_handles_padding_and_bottom_up_stride() {
+        // Two rows of 4 bytes (1px RGBA placeholder) inside 6-byte pitch with 2B padding.
+        let src = [1, 2, 3, 4, 99, 99, 5, 6, 7, 8, 88, 88];
+        let mut top_down = Vec::new();
+        assert!(copy_strided_rows(&src, 4, 2, 6, false, &mut top_down));
+        assert_eq!(top_down, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut bottom_up = Vec::new();
+        assert!(copy_strided_rows(&src, 4, 2, 6, true, &mut bottom_up));
+        assert_eq!(bottom_up, [5, 6, 7, 8, 1, 2, 3, 4]);
+        assert!(!copy_strided_rows(&src, 4, 3, 6, false, &mut Vec::new()));
+    }
+
+    #[test]
+    fn media_runtime_startup_is_refcounted_for_overlapping_sessions() {
+        // Other tests may hold a guard concurrently, so only assert that the
+        // inner guard dropping never releases the outer guard's reference.
+        with_media(|| {
+            with_media(|| Ok(()))?;
+            assert!(*MF_REFS.lock().unwrap() >= 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn update_coalesces_multiple_queued_frames() {
+        let (tx, events) = channel();
+        let (mute, _rx) = channel();
+        let mut player = Player {
+            session: Some(Session { events, mute }),
+            ..Default::default()
+        };
+        for i in 0..3 {
+            tx.send(Event::Picture(Frame {
+                pixels: Pixels {
+                    w: 1,
+                    h: 1,
+                    data: vec![i as u8, 0, 0, 255],
+                },
+                turns: 0,
+            }))
+            .unwrap();
+        }
+        player.update();
+        assert_eq!(player.serial, 3);
+        assert_eq!(player.frame.as_ref().unwrap().pixels.data[0], 2);
+    }
+
     #[test]
     fn decodes_video_and_audio_from_memory() {
         with_media(|| unsafe {

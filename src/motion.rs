@@ -1,5 +1,7 @@
 //! Locate an embedded movie without decoding it or writing a temporary file.
 mod details;
+#[path = "motion/pairing.rs"]
+mod pairing;
 pub use details::VideoInfo;
 use std::{
     fs::File,
@@ -207,15 +209,23 @@ pub fn detect(path: &Path) -> Option<Clip> {
             });
         }
     }
-    // iPhone exports commonly arrive as IMG_...HEIC/JPG and IMG_...MOV.
-    let path = path.with_extension("MOV");
-    let mut side = File::open(&path).ok()?;
+    // iPhone exports commonly arrive as IMG_...HEIC/JPG and IMG_...MOV. Verify
+    // content identifier / timestamps / aspect so same-name files do not pair.
+    let sidecar = path.with_extension("MOV");
+    let mut side = File::open(&sidecar).ok()?;
     let len = side.metadata().ok()?.len();
     if len > MAX_CLIP {
         return None;
     }
     let range = movie(&mut side, 0, len)?;
-    Some(Clip { path, range })
+    let clip = Clip {
+        path: sidecar,
+        range,
+    };
+    if !pairing::sidecar_matches(path, &clip) {
+        return None;
+    }
+    Some(clip)
 }
 
 #[cfg(test)]
@@ -259,6 +269,106 @@ mod tests {
         write(&[&vec![1; BLOCK - 5], VIDEO]);
         assert_eq!(detect(&path).unwrap().read().unwrap(), VIDEO);
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn sidecar_pairing_respects_content_id_and_timestamp_guard() {
+        fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        }
+        fn mov_with_id(video: &[u8], uuid: &str) -> Vec<u8> {
+            let key = b"com.apple.quicktime.content.identifier";
+            let mut key_entry = Vec::new();
+            key_entry.extend_from_slice(&((8 + key.len()) as u32).to_be_bytes());
+            key_entry.extend_from_slice(b"mdta");
+            key_entry.extend_from_slice(key);
+            let mut keys_body = vec![0, 0, 0, 0];
+            keys_body.extend_from_slice(&1u32.to_be_bytes());
+            keys_body.extend_from_slice(&key_entry);
+            let mut data_body = vec![0, 0, 0, 1, 0, 0, 0, 0];
+            data_body.extend_from_slice(uuid.as_bytes());
+            let item = atom(&1u32.to_be_bytes(), &atom(b"data", &data_body));
+            let mut meta_body = vec![0, 0, 0, 0];
+            meta_body.extend_from_slice(&atom(b"keys", &keys_body));
+            meta_body.extend_from_slice(&atom(b"ilst", &item));
+            let meta = atom(b"meta", &meta_body);
+            let mut pos = 0usize;
+            while pos + 8 <= video.len() {
+                let size = u32::from_be_bytes(video[pos..pos + 4].try_into().unwrap()) as usize;
+                if &video[pos + 4..pos + 8] == b"moov" {
+                    let mut out = video[..pos].to_vec();
+                    out.extend_from_slice(&((size + meta.len()) as u32).to_be_bytes());
+                    out.extend_from_slice(b"moov");
+                    out.extend_from_slice(&video[pos + 8..pos + size]);
+                    out.extend_from_slice(&meta);
+                    out.extend_from_slice(&video[pos + size..]);
+                    return out;
+                }
+                pos += size;
+            }
+            unreachable!("moov box in fixture");
+        }
+        fn jpg_with_xmp(cover: &[u8], uuid: &str) -> Vec<u8> {
+            let mut payload = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+            payload.extend_from_slice(
+                format!(r#"<rdf:Description apple-fi:ContentIdentifier="{uuid}"/>"#).as_bytes(),
+            );
+            let mut seg = vec![0xff, 0xe1];
+            seg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            seg.extend_from_slice(&payload);
+            let mut out = vec![0xff, 0xd8];
+            out.extend_from_slice(&seg);
+            out.extend_from_slice(&cover[2..]);
+            out
+        }
+        fn age_mtime(path: &Path, seconds_ago: u64) {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds_ago);
+            file.set_times(std::fs::FileTimes::new().set_modified(when))
+                .unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("neolinks-pair-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cover = include_bytes!("../tests/fixtures/pattern.jpg");
+        let id_a = "11112222-3333-4444-5555-666677778888";
+        let id_b = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+        let path = dir.join("IMG_0042.JPG");
+        let mov = dir.join("IMG_0042.MOV");
+
+        std::fs::write(&path, jpg_with_xmp(cover, id_a)).unwrap();
+        std::fs::write(&mov, mov_with_id(VIDEO, id_a)).unwrap();
+        age_mtime(&path, 3600);
+        assert!(
+            detect(&path).is_some(),
+            "matching Content ID pairs across times"
+        );
+
+        std::fs::write(&mov, mov_with_id(VIDEO, id_b)).unwrap();
+        assert!(
+            detect(&path).is_none(),
+            "conflicting Content IDs must not pair"
+        );
+
+        // Plain cover without XMP relies on mtime / aspect consistency.
+        std::fs::write(&path, cover).unwrap();
+        std::fs::write(&mov, VIDEO).unwrap();
+        age_mtime(&path, 3600);
+        age_mtime(&mov, 60);
+        assert!(detect(&path).is_none(), "stale same-name MOV must not pair");
+        age_mtime(&mov, 3600 + 2);
+        assert!(
+            detect(&path).is_some(),
+            "capture-time-matched pair is accepted"
+        );
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(mov).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 
