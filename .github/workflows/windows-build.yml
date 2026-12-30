@@ -1,9 +1,8 @@
 name: Windows build and verification
 
+# Manual-only: pushing to main or opening PRs never auto-triggers builds.
+# Run on demand from GitHub Actions -> Run workflow if needed.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 # No signing credentials, release publication or write access to the repository.
