@@ -1,0 +1,501 @@
+//! Native desktop settings menu and one local preference.
+use crate::{strings, view::Theme};
+use std::{ffi::c_void, fs, path::PathBuf};
+use windows::{
+    core::{w, HSTRING, PCWSTR},
+    Win32::{
+        Foundation::{ERROR_SUCCESS, HWND, POINT},
+        System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+        UI::WindowsAndMessaging::*,
+    },
+};
+
+const SYSTEM: usize = 1;
+const LIGHT: usize = 2;
+const DARK: usize = 3;
+const ABOUT: usize = 4;
+const INFO: usize = 5;
+const ANDROID: usize = 6;
+const ANDROID_URL: &str = "https://neolinks.top/#download";
+
+/// User's appearance choice. `System` follows the Windows app color mode;
+/// explicit `Light` / `Dark` pin the UI regardless of later OS changes.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub fn from_theme(theme: Theme) -> Self {
+        if theme.dark() {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+
+    pub fn resolve(self, system_dark: bool) -> Theme {
+        match self {
+            Self::System if system_dark => Theme::Dark,
+            Self::System => Theme::Light,
+            Self::Light => Theme::Light,
+            Self::Dark => Theme::Dark,
+        }
+    }
+
+    fn value(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+pub enum Command {
+    Theme(ThemePreference),
+    About,
+    Android,
+    Info,
+}
+
+fn preference_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("NeoLinks").join("WindowsViewer"))
+}
+
+fn preference_path() -> Option<PathBuf> {
+    preference_dir().map(|p| p.join("theme.txt"))
+}
+
+fn window_memory_path() -> Option<PathBuf> {
+    preference_dir().map(|p| p.join("window.txt"))
+}
+
+fn last_dir_path() -> Option<PathBuf> {
+    preference_dir().map(|p| p.join("last_dir.txt"))
+}
+
+fn write_preference(path: Option<PathBuf>, value: &[u8]) {
+    if let Some(p) = path {
+        if let Some(parent) = p.parent() {
+            if fs::create_dir_all(parent).is_ok() {
+                let _ = fs::write(p, value);
+            }
+        }
+    }
+}
+
+fn parse_preference(raw: &str) -> ThemePreference {
+    match raw.trim() {
+        "light" => ThemePreference::Light,
+        "dark" => ThemePreference::Dark,
+        _ => ThemePreference::System,
+    }
+}
+
+/// Windows "app mode" dark flag (Settings → Personalization → Colors).
+/// Missing or unreadable values fall back to the light theme.
+pub fn system_dark() -> bool {
+    let mut light: u32 = 1;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut light as *mut u32).cast::<c_void>()),
+            Some(&mut size),
+        )
+    };
+    status == ERROR_SUCCESS && light == 0
+}
+
+pub fn load_preference() -> ThemePreference {
+    preference_path()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| parse_preference(&s))
+        .unwrap_or_default()
+}
+
+pub fn save_preference(preference: ThemePreference) {
+    write_preference(preference_path(), preference.value().as_bytes());
+}
+
+pub fn load_live_muted() -> bool {
+    preference_dir()
+        .and_then(|dir| fs::read(dir.join("live_muted.txt")).ok())
+        .is_some_and(|bytes| bytes == b"1")
+}
+
+pub fn save_live_muted(muted: bool) {
+    write_preference(
+        preference_dir().map(|dir| dir.join("live_muted.txt")),
+        if muted { b"1" } else { b"0" },
+    );
+}
+
+pub fn load_info_width() -> Option<f32> {
+    fs::read_to_string(preference_dir()?.join("info_width.txt")).ok()?.trim().parse().ok()
+}
+
+pub fn save_info_width(width: f32) {
+    write_preference(preference_dir().map(|p| p.join("info_width.txt")), width.to_string().as_bytes());
+}
+
+/// Screen-space window rectangle (physical pixels, matching Win32 window
+/// placement coordinates).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl WindowRect {
+    pub fn right(self) -> i32 {
+        self.left + self.width
+    }
+}
+
+/// Work area of one monitor in the same screen coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkArea {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Last remembered window placement: normal (restored) bounds plus whether the
+/// window was maximized. Minimized is never stored as a restored state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowMemory {
+    pub rect: WindowRect,
+    pub maximized: bool,
+}
+
+const MIN_SAVED_WIDTH: i32 = 200;
+const MIN_SAVED_HEIGHT: i32 = 120;
+const TITLE_GRAB_HEIGHT: i32 = 32;
+const MIN_TITLE_VISIBLE_WIDTH: i32 = 80;
+const MIN_TITLE_VISIBLE_HEIGHT: i32 = 16;
+
+impl WindowMemory {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.split_whitespace();
+        let left = parts.next()?.parse().ok()?;
+        let top = parts.next()?.parse().ok()?;
+        let width: i32 = parts.next()?.parse().ok()?;
+        let height: i32 = parts.next()?.parse().ok()?;
+        let maximized = match parts.next()? {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        if parts.next().is_some()
+            || width < MIN_SAVED_WIDTH
+            || height < MIN_SAVED_HEIGHT
+        {
+            return None;
+        }
+        Some(Self {
+            rect: WindowRect {
+                left,
+                top,
+                width,
+                height,
+            },
+            maximized,
+        })
+    }
+
+    pub fn serialize(self) -> String {
+        format!(
+            "{} {} {} {} {}",
+            self.rect.left,
+            self.rect.top,
+            self.rect.width,
+            self.rect.height,
+            u8::from(self.maximized)
+        )
+    }
+
+    /// The remembered window must still offer a grabbable strip of its title
+    /// bar on at least one monitor, otherwise it would be lost off-screen.
+    pub fn usable_on(self, works: &[WorkArea]) -> bool {
+        let r = self.rect;
+        let title_height = TITLE_GRAB_HEIGHT.min(r.height);
+        works.iter().any(|w| {
+            let visible_width =
+                (r.right().min(w.right) - r.left.max(w.left)).max(0);
+            let visible_title_height =
+                ((r.top + title_height).min(w.bottom) - r.top.max(w.top)).max(0);
+            visible_width >= MIN_TITLE_VISIBLE_WIDTH
+                && visible_title_height >= MIN_TITLE_VISIBLE_HEIGHT
+        })
+    }
+}
+
+pub fn load_window() -> Option<WindowMemory> {
+    let raw = fs::read_to_string(window_memory_path()?).ok()?;
+    WindowMemory::parse(&raw)
+}
+
+pub fn save_window(memory: WindowMemory) {
+    write_preference(
+        window_memory_path(),
+        memory.serialize().as_bytes(),
+    );
+}
+
+/// Folder used by the previous Open dialog; ignored if it no longer exists.
+pub fn load_last_dir() -> Option<PathBuf> {
+    let raw = fs::read_to_string(last_dir_path()?).ok()?;
+    let dir = PathBuf::from(raw.trim_end_matches(['\r', '\n']));
+    (!dir.as_os_str().is_empty() && dir.is_dir()).then_some(dir)
+}
+
+pub fn save_last_dir(dir: &std::path::Path) {
+    write_preference(last_dir_path(), dir.to_string_lossy().as_bytes());
+}
+
+/// Titlebar context menu. Keep the ordinary Alt+Space system menu intact.
+pub unsafe fn popup(
+    hwnd: HWND,
+    point: POINT,
+    lang: usize,
+    preference: ThemePreference,
+    info_available: bool,
+) -> Option<Command> {
+    let menu = CreatePopupMenu().ok()?;
+    let sub = match CreatePopupMenu() {
+        Ok(h) => h,
+        Err(_) => {
+            let _ = DestroyMenu(menu);
+            return None;
+        }
+    };
+    let check = |value: ThemePreference| {
+        if preference == value {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        }
+    };
+    let entries = AppendMenuW(
+        sub,
+        MF_STRING | check(ThemePreference::System),
+        SYSTEM,
+        &HSTRING::from(strings::SYSTEM_THEME[lang]),
+    )
+    .and_then(|_| {
+        AppendMenuW(
+            sub,
+            MF_STRING | check(ThemePreference::Light),
+            LIGHT,
+            &HSTRING::from(strings::LIGHT_THEME[lang]),
+        )
+    })
+    .and_then(|_| {
+        AppendMenuW(
+            sub,
+            MF_STRING | check(ThemePreference::Dark),
+            DARK,
+            &HSTRING::from(strings::DARK_THEME[lang]),
+        )
+    });
+    let info_added = !info_available
+        || (AppendMenuW(
+            menu,
+            MF_STRING,
+            INFO,
+            &HSTRING::from(strings::GALLERY_INFO_IMAGE[lang]),
+        )
+        .is_ok()
+            && AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).is_ok());
+    let attached = info_added
+        && entries.is_ok()
+        && AppendMenuW(
+            menu,
+            MF_POPUP,
+            sub.0 as usize,
+            &HSTRING::from(strings::SETTINGS[lang]),
+        )
+        .is_ok();
+    let ready = attached
+        && AppendMenuW(menu, MF_STRING, ANDROID, &HSTRING::from(strings::ANDROID_LINK[lang])).is_ok()
+        && AppendMenuW(
+            menu,
+            MF_STRING,
+            ABOUT,
+            &HSTRING::from(strings::ABOUT[lang]),
+        )
+        .is_ok();
+    let selection = if ready {
+        let _ = SetForegroundWindow(hwnd);
+        TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            None,
+            hwnd,
+            None,
+        )
+        .0 as usize
+    } else {
+        0
+    };
+    let _ = DestroyMenu(menu);
+    if !attached {
+        let _ = DestroyMenu(sub);
+    }
+    match selection {
+        SYSTEM => Some(Command::Theme(ThemePreference::System)),
+        LIGHT => Some(Command::Theme(ThemePreference::Light)),
+        DARK => Some(Command::Theme(ThemePreference::Dark)),
+        ABOUT => Some(Command::About),
+        ANDROID => Some(Command::Android),
+        INFO => Some(Command::Info),
+        _ => None,
+    }
+}
+
+pub unsafe fn open_android(hwnd: HWND, lang: usize) {
+    let result = windows::Win32::UI::Shell::ShellExecuteW(
+        Some(hwnd), w!("open"), &HSTRING::from(ANDROID_URL),
+        PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL,
+    );
+    if result.0 as isize <= 32 {
+        let message = format!("{}\n\n{ANDROID_URL}", strings::BROWSER_FAILED[lang]);
+        MessageBoxW(Some(hwnd), &HSTRING::from(message), w!("NeoLinks"), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+pub unsafe fn about(hwnd: HWND, lang: usize) {
+    let message = format!(
+        "NeoLinks\n{}\n{} {}\n\nhttps://wavejiang.github.io/neolinks-windows/",
+        strings::ABOUT_DESCRIPTION[lang],
+        strings::VERSION[lang],
+        env!("CARGO_PKG_VERSION")
+    );
+    MessageBoxW(
+        Some(hwnd),
+        &HSTRING::from(message),
+        &HSTRING::from(strings::ABOUT[lang]),
+        MB_OK | MB_ICONINFORMATION,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn theme_roundtrips_and_unknown_values_follow_system() {
+        for preference in [
+            ThemePreference::System,
+            ThemePreference::Light,
+            ThemePreference::Dark,
+        ] {
+            assert_eq!(parse_preference(preference.value()), preference);
+        }
+        assert_eq!(parse_preference("dark\r\n"), ThemePreference::Dark);
+        assert_eq!(parse_preference("light"), ThemePreference::Light);
+        assert_eq!(parse_preference(""), ThemePreference::System);
+        assert_eq!(parse_preference("unknown"), ThemePreference::System);
+    }
+
+    #[test]
+    fn preference_resolves_against_system_dark() {
+        assert_eq!(ThemePreference::System.resolve(false), Theme::Light);
+        assert_eq!(ThemePreference::System.resolve(true), Theme::Dark);
+        assert_eq!(ThemePreference::Light.resolve(true), Theme::Light);
+        assert_eq!(ThemePreference::Dark.resolve(false), Theme::Dark);
+        assert_eq!(
+            ThemePreference::from_theme(Theme::Dark),
+            ThemePreference::Dark
+        );
+        assert_eq!(
+            ThemePreference::from_theme(Theme::Light),
+            ThemePreference::Light
+        );
+    }
+
+    #[test]
+    fn window_memory_roundtrips_and_rejects_invalid_values() {
+        let memory = WindowMemory {
+            rect: WindowRect {
+                left: -1280,
+                top: 40,
+                width: 900,
+                height: 600,
+            },
+            maximized: true,
+        };
+        assert_eq!(WindowMemory::parse(&memory.serialize()), Some(memory));
+        assert_eq!(
+            WindowMemory::parse("10 20 800 600 0"),
+            Some(WindowMemory {
+                rect: WindowRect {
+                    left: 10,
+                    top: 20,
+                    width: 800,
+                    height: 600,
+                },
+                maximized: false,
+            })
+        );
+        assert_eq!(WindowMemory::parse("1 2 3"), None);
+        assert_eq!(WindowMemory::parse("1 2 -5 600 0"), None);
+        assert_eq!(WindowMemory::parse("1 2 100 600 0"), None);
+        assert_eq!(WindowMemory::parse("1 2 800 600 2"), None);
+        assert_eq!(WindowMemory::parse("1 2 800 600 0 extra"), None);
+        assert_eq!(WindowMemory::parse("a b c d 0"), None);
+        assert_eq!(WindowMemory::parse(""), None);
+    }
+
+    #[test]
+    fn window_memory_requires_grabbable_titlebar_on_some_monitor() {
+        let primary = WorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let secondary = WorkArea {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+        };
+        let memory = |left, top, width, height| WindowMemory {
+            rect: WindowRect {
+                left,
+                top,
+                width,
+                height,
+            },
+            maximized: false,
+        };
+        assert!(memory(100, 100, 900, 600).usable_on(&[primary]));
+        assert!(memory(2500, 100, 900, 600).usable_on(&[primary, secondary]));
+        assert!(!memory(3000, 100, 900, 600).usable_on(&[primary]));
+        // Fully off the left edge, or the title bar above the screen.
+        assert!(!memory(-1000, 100, 900, 600).usable_on(&[primary]));
+        assert!(!memory(100, -800, 900, 600).usable_on(&[primary]));
+        // Only 20px of the title bar peeks in; 120px is still grabbable.
+        assert!(!memory(1900, 100, 900, 600).usable_on(&[primary]));
+        assert!(memory(1800, 100, 900, 600).usable_on(&[primary]));
+        // Title bar overlapping the screen bottom edge is not useful.
+        assert!(!memory(100, 1030, 900, 600).usable_on(&[primary]));
+        assert!(!memory(100, 100, 900, 600).usable_on(&[]));
+    }
+}

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NeoLinks Windows · 本地看图与实况照片播放</title>
+  <meta name="description" content="下载 NeoLinks Windows x64 便携版。开源的本地看图工具，支持实况照片、GIF、缩略图胶片栏和 EXIF 信息。">
+  <link rel="canonical" href="https://wavejiang.github.io/neolinks-windows/">
+  <meta name="theme-color" content="#f7f8f5">
+  <meta property="og:title" content="NeoLinks for Windows">
+  <meta property="og:description" content="在电脑上翻看照片，播放实况。开源、免安装。">
+  <meta property="og:image" content="https://wavejiang.github.io/neolinks-windows/viewer.webp">
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="wrap">
+    <a class="brand" href="./" aria-label="NeoLinks Windows 首页"><img src="icon.png" width="34" height="34" alt="">NeoLinks</a>
+    <nav aria-label="主导航">
+      <a class="nav-guide" href="#guide">使用指南</a>
+      <a href="#android">Android 版</a>
+      <a href="https://github.com/WaveJiang/neolinks-windows">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero wrap" aria-labelledby="title">
+      <div class="intro">
+        <div class="eyebrow"><i></i> 开源看图工具</div>
+        <h1 id="title">NeoLinks<br><span>for Windows</span></h1>
+        <p>拖入一个文件夹，沿着胶片栏翻看照片。<br class="wide">长按实况照片，让拍下的瞬间动起来。</p>
+        <div class="actions">
+          <a class="download" href="https://github.com/WaveJiang/neolinks-windows/releases/download/v0.1.0/NeoLinks-Windows-x64-0.1.0.zip">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+            下载便携版
+          </a>
+          <a class="under" href="https://github.com/WaveJiang/neolinks-windows/releases/tag/v0.1.0">发行说明 ↗</a>
+        </div>
+        <p class="meta">Windows x64　/　v0.1.0 预览版　/　ZIP</p>
+      </div>
+      <figure>
+        <div class="screen">
+          <img id="preview" src="viewer.webp" width="1400" height="932" fetchpriority="high" alt="深色界面中的海岸照片，下方展开缩略图胶片栏">
+        </div>
+        <figcaption>
+          <span id="caption" aria-live="polite">01　/　胶片栏</span>
+          <div class="modes" role="group" aria-label="切换实机截图" hidden>
+            <button type="button" data-image="viewer.webp" aria-pressed="true">胶片栏</button>
+            <button type="button" data-image="light.webp" aria-pressed="false">浅色</button>
+            <button type="button" data-image="focus.webp" aria-pressed="false">沉浸</button>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="guide wrap" id="guide" aria-labelledby="guide-title">
+      <div>
+        <p class="eyebrow">使用指南</p>
+        <h2 id="guide-title">解压，打开照片。</h2>
+        <p>解压 ZIP，运行 <code>NeoLinks.exe</code>。无需安装，旋转和缩放不会改动原图。</p>
+        <p class="note">预览版尚未签名，可在<a href="https://github.com/WaveJiang/neolinks-windows/releases/tag/v0.1.0">发布页</a>核对 SHA-256。HEIC、HEVC 等格式需要相应的系统解码器。</p>
+      </div>
+      <div class="keys">
+        <div><span>打开照片，可多选</span><kbd>Ctrl + O</kbd></div>
+        <div><span>展开缩略图胶片栏</span><kbd>G</kbd></div>
+        <div><span>播放实况照片</span><kbd>L</kbd></div>
+        <div><span>查看拍摄参数与 EXIF</span><kbd>I</kbd></div>
+        <a class="under" href="https://github.com/WaveJiang/neolinks-windows/blob/main/guide/VIEWER.md">所有快捷键与使用说明 ↗</a>
+      </div>
+    </section>
+    <section class="phone" id="android" aria-labelledby="android-title">
+      <div class="wrap phone-inner">
+        <div>
+          <p class="eyebrow">NeoLinks for Android</p>
+          <h2 id="android-title">手机相册，随手整理。</h2>
+          <p>在 Android 手机上管理相册、编辑照片、添加水印，还能处理动态照片。</p>
+          <a class="under" href="https://neolinks.top/#download">下载 NeoLinks 安卓版 <span aria-hidden="true">↗</span></a>
+        </div>
+        <a class="qr" href="https://neolinks.top/#download"><img src="android.png" width="120" height="120" alt="NeoLinks 安卓下载页二维码">手机扫码下载</a>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>© 2026 NeoLinks</span>
+    <nav aria-label="项目链接"><a href="https://github.com/WaveJiang/neolinks-windows/blob/main/LICENSE">MIT 许可</a><a href="https://github.com/WaveJiang/neolinks-windows/issues">反馈问题 ↗</a></nav>
+  </footer>
+  <script>
+    const modes = document.querySelector('.modes');
+    const preview = document.getElementById('preview');
+    const descriptions = [preview.alt, '浅色窗口中的湖泊照片', '隐藏工具栏后完整显示海岸照片'];
+    const buttons = Array.from(modes.querySelectorAll('button'));
+    buttons.forEach((button, index) => {
+      button.addEventListener('click', () => {
+        preview.src = button.dataset.image;
+        preview.alt = descriptions[index];
+        document.getElementById('caption').textContent = '0' + (index + 1) + '　/　' + button.textContent;
+        buttons.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+      });
+    });
+    modes.hidden = false;
+  </script>
+</body>
+</html>
