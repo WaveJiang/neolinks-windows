@@ -1489,6 +1489,18 @@ impl Painter {
         hover: Option<(u32, f32)>,
     ) -> bool {
         let dark = m.theme.dark();
+        // No photo exists beneath the windowed bottom dock. During sidebar
+        // transforms, avoid CPU resampling changing glass patches every frame.
+        // The themed material retains the same shape and contrast.
+        let docked = !l.full && (slot == G_TOOLBAR || slot == G_FILMSTRIP);
+        if docked || m.info.is_animating() || m.info.is_resizing() {
+            self.fill_alpha(draw, radius, tint, if dark { 0.90 } else { 0.96 });
+            if let Some((color, alpha)) = hover {
+                self.fill_alpha(draw, radius, color, alpha);
+            }
+            self.stroke_alpha(draw, radius, p.divider, 0.85, 1.);
+            return false;
+        }
         if !self.begin_glass(
             slot,
             m,
@@ -1688,7 +1700,10 @@ impl Painter {
         let hovered = m.hover();
         let dark = m.theme.dark();
         let (tint, tint_alpha) = frosted_tint(dark);
-        crate::filmstrip::draw(self, m, l, p);
+        let bottom_visible = m.bottom_chrome_near(m.mouse);
+        if bottom_visible {
+            crate::filmstrip::draw(self, m, l, p);
+        }
         if m.live.clip.is_some() {
             let b = l.live();
             let active = m.live.active();
@@ -1764,6 +1779,7 @@ impl Painter {
                 );
             }
         }
+        if !bottom_visible { return; }
         let tb = l.toolbar();
         let cx = tb.left + tb.width / 2.;
         let cy = tb.top + tb.height / 2.;
@@ -2034,14 +2050,15 @@ impl Painter {
             pal.canvas
         })));
         let clip_left = m.content_left;
-        let clipped = view_top > 0. || clip_left > 0.;
+        let bottom = m.photo_bottom();
+        let clipped = view_top > 0. || clip_left > 0. || bottom < m.window.1;
         if clipped {
             self.rt.PushAxisAlignedClip(
                 &D2D_RECT_F {
                     left: clip_left,
                     top: view_top,
                     right: m.window.0,
-                    bottom: m.window.1,
+                    bottom,
                 },
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );

@@ -244,7 +244,7 @@ impl Model {
     }
     unsafe fn sync_anim_timer(&self, hwnd: HWND) {
         if self.animations_active() {
-            SetTimer(Some(hwnd), ANIM, if self.zoom_motion.active() { 10 } else { 16 }, None);
+            SetTimer(Some(hwnd), ANIM, if self.zoom_motion.active() || self.info.is_animating() || self.film.is_animating() { 10 } else { 16 }, None);
         } else {
             let _ = KillTimer(Some(hwnd), ANIM);
         }
@@ -262,6 +262,7 @@ impl Model {
                 active |= p.step(now);
             }
         }
+        let film_was_animating = self.film.is_animating();
         if self.film.step(now) {
             active = true;
         }
@@ -269,8 +270,13 @@ impl Model {
         if self.info.step_reveal(now) {
             active = true;
         }
-        if info_was_animating {
-            self.recompute_geometry();
+        if info_was_animating || film_was_animating {
+            // Update transforms every frame; thumbnail requests only after the
+            // sidebar settles, avoiding churn as cells cross width thresholds.
+            self.recompute_viewport();
+            if info_was_animating && !self.info.is_animating() {
+                self.refresh_film();
+            }
         }
         if self.info.advance_spinner(now) {
             active = true;
@@ -310,31 +316,40 @@ impl Model {
     /// Recompute the image viewport and content-aware control placement when
     /// the window or the docked sidebar width/inset changes.
     fn recompute_geometry(&mut self) {
+        self.recompute_viewport();
+        self.refresh_film();
+    }
+    fn recompute_viewport(&mut self) {
         let previous_viewport = self.view.viewport;
         let previous_origin = self.view_left;
         let top = self.view_offset();
         let l = self.layout();
         self.content_left = l.left * self.dpi;
         self.view.full_screen = self.saved.is_some();
+        let bottom = self.photo_bottom();
         let margin = if self.saved.is_some() {
             0.
         } else {
             (IMAGE_MARGIN * self.dpi)
                 .min(self.window.0 * 0.2)
-                .min((self.window.1 - top).max(0.) * 0.2)
+                .min((bottom - top).max(0.) * 0.2)
         };
         self.view_margin = margin;
         self.view_left = self.content_left + margin;
         self.view.viewport = Point(
             (self.window.0 - self.view_left - margin).max(1.),
-            (self.window.1 - top - margin * 2.).max(1.),
+            (bottom - top - margin * 2.).max(1.),
         );
         if previous_viewport != self.view.viewport || previous_origin != self.view_left {
             self.zoom_motion.cancel();
         }
         self.view.constrain();
-        let l = self.layout();
-        self.film.refresh(l, &self.files);
+    }
+    fn photo_bottom(&self) -> f32 {
+        self.layout().photo_bottom(self.film.progress()) * self.dpi
+    }
+    fn bottom_chrome_near(&self, p: Point) -> bool {
+        self.layout().bottom_chrome_near(p, self.film.is_visual())
     }
     fn caption_button(&self, logical: Point) -> Option<CaptionAction> {
         let l = self.layout();
@@ -382,7 +397,7 @@ impl Model {
             return None;
         }
         if interactive {
-            if !self.film.is_open() || !self.chrome_interactive() {
+            if !self.film.is_open() || !self.chrome_interactive() || !self.bottom_chrome_near(self.mouse) {
                 return None;
             }
         } else if !self.film.is_visual() {
@@ -450,7 +465,7 @@ impl Model {
         }
         let l = self.layout();
         if l.fullscreen_exit(pointer).is_some_and(|b| b.contains(pointer)) { return true; }
-        if l.toolbar().contains(pointer) {
+        if self.bottom_chrome_near(pointer) && l.toolbar().contains(pointer) {
             return true;
         }
         if self.live.clip.is_some() && l.live().contains(pointer) {
@@ -581,11 +596,9 @@ impl Model {
         self.dpi = GetDpiForWindow(hwnd) as f32 / 96.;
         self.window = Point(r.right as f32, r.bottom as f32);
         self.zoomed = IsZoomed(hwnd).as_bool();
-        // Controls float over the photo instead of reserving a bottom band.
-        // In windowed mode a small symmetric margin shows the photo shadow
-        // against the frame; fullscreen stays edge-to-edge. A docked info
-        // sidebar reserves its own left column so the image and all controls
-        // stay beside it instead of underneath it.
+        // A stable windowed dock leaves the photo unobstructed even when
+        // controls reappear. Fullscreen stays edge-to-edge; the bottom
+        // controls reveal only when the pointer approaches them.
         self.recompute_geometry();
         let l = self.layout();
         let lang = self.lang;
@@ -907,6 +920,7 @@ impl App {
         m.file_notice = None;
         m.loading = true;
         m.error = false;
+        m.recompute_viewport();
         m.slow = false;
         m.photo = PhotoGesture::default();
         if let Some(edge) = m.edge_press.take() { m.press_up(edge, Instant::now()); }
@@ -1086,6 +1100,7 @@ impl App {
             if self.m.files.len() > 1 {
                 let now = Instant::now();
                 self.m.film.toggle(now);
+                self.m.recompute_viewport();
                 self.m.follow_film(filmstrip::Follow::Center);
                 self.m.sync_anim_timer(self.hwnd);
                 redraw(self.hwnd);
@@ -1207,6 +1222,7 @@ impl App {
         let before = m.hover();
         let prev = m.mouse;
         let before_exit = layout.fullscreen_exit(prev).is_some();
+        let before_bottom = m.bottom_chrome_near(prev);
         let before_film = m.film_cell(prev);
         let before_edge = layout.edge(prev).is_some();
         let before_interactive = m.chrome_interactive();
@@ -1270,6 +1286,7 @@ impl App {
         let after_film = m.film_cell(m.mouse);
         let after_edge = layout.edge(m.mouse).is_some();
         let surface_changed = before_exit != layout.fullscreen_exit(m.mouse).is_some()
+            || before_bottom != m.bottom_chrome_near(m.mouse)
             || before_edge != after_edge
             || before_interactive != m.chrome_interactive()
             || before_info_close != after_info_close;
@@ -1444,7 +1461,7 @@ impl App {
                 } else if wp.0 == ANIM {
                     let now = Instant::now();
                     if m.step_animations(now) {
-                        SetTimer(Some(hwnd), ANIM, if m.zoom_motion.active() { 10 } else { 16 }, None);
+                        SetTimer(Some(hwnd), ANIM, if m.zoom_motion.active() || m.info.is_animating() || m.film.is_animating() { 10 } else { 16 }, None);
                     }
                 } else if wp.0 == INFO_SLOW {
                     if m.info.promote_pending() {
@@ -1513,7 +1530,8 @@ impl App {
                 m.last_clean_photo_click = false;
                 if !m.error && !m.files.is_empty() { m.show_chrome(hwnd); }
                 let anchor = m.view_point(Point(anchor.x as f32, anchor.y as f32));
-                if m.image_ready() {
+                if m.image_ready() && anchor.0 >= 0. && anchor.0 < m.view.viewport.0
+                    && anchor.1 >= 0. && anchor.1 < m.view.viewport.1 {
                     m.zoom_motion.wheel(&mut m.view, steps, anchor, Instant::now());
                     m.sync_anim_timer(hwnd);
                 }

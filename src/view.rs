@@ -427,6 +427,19 @@ impl Layout {
             caption::HEIGHT
         }
     }
+    /// Windowed photographs live above a separate bottom dock, not underneath
+    /// its controls. Fullscreen retains every pixel of the available canvas.
+    pub fn photo_bottom(self, film_progress: f32) -> f32 {
+        if self.full || self.empty { return self.h; }
+        let film = if self.multiple && film_progress > 0. {
+            crate::filmstrip::STRIP_GAP + crate::filmstrip::STRIP_HEIGHT * film_progress.clamp(0., 1.)
+        } else { 0. };
+        (self.h - BAR - film).max(self.caption_height() + 1.)
+    }
+    pub fn bottom_chrome_near(self, p: Point, film_open: bool) -> bool {
+        !self.full || (p.0 >= self.left && p.0 <= self.w && p.1 <= self.h
+            && p.1 >= self.h - BAR - if film_open { crate::filmstrip::STRIP_HEIGHT + crate::filmstrip::STRIP_GAP + 12. } else { 12. })
+    }
     pub fn content_width(self) -> f32 {
         (self.w - self.left).max(0.)
     }
@@ -1130,5 +1143,26 @@ mod tests {
                 None
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dock_tests {
+    use super::*;
+    #[test]
+    fn windowed_dock_never_covers_fitted_photo() {
+        let l = Layout { w: 1200., h: 800., full: false, empty: false, multiple: true, left: 0. };
+        assert!(l.photo_bottom(0.) <= l.toolbar().top);
+        let strip = crate::filmstrip::layout(l, 10, 0.);
+        for progress in [0.1, 0.5, 0.9, 1.] {
+            let visible_top = strip.strip.bottom() - strip.strip.height * progress;
+            assert!(l.photo_bottom(progress) <= visible_top);
+        }
+        let full = Layout { full: true, ..l };
+        assert_eq!(full.photo_bottom(1.), full.h);
+        assert!(!full.bottom_chrome_near(Point(600.,400.), true));
+        assert!(full.bottom_chrome_near(Point(600.,790.), true));
+        assert!(full.bottom_chrome_near(Point(600.,660.), true));
+        assert!(!full.bottom_chrome_near(Point(600.,660.), false));
     }
 }
