@@ -178,21 +178,33 @@ pub enum DecodeError {
     TooLarge,
 }
 
+/// Formats for which Windows always ships a built-in WIC decoder. If WIC fails
+/// to find a decoder for one of these extensions, the bytes are corrupt/unrecognized
+/// rather than a missing optional codec (verified on real machine where garbage
+/// bytes with a `.jpg` extension produced WIC_COMPONENT_NOT_FOUND).
+const OS_BUILTIN_FORMATS: &str = "jpg;jpeg;jfif;png;bmp;gif;tiff;tif;ico";
+
+fn is_os_builtin_extension(ext: &str) -> bool {
+    OS_BUILTIN_FORMATS
+        .split(';')
+        .any(|f| f.eq_ignore_ascii_case(ext))
+}
+
 pub fn classify_error(code: HRESULT, path: &Path, size_limit: bool) -> DecodeError {
     if size_limit || code == HR_IMAGE_SIZE_OUT_OF_RANGE || code == HR_VALUE_OUT_OF_RANGE {
         return DecodeError::TooLarge;
     }
+    let ext = path.extension().and_then(|e| e.to_str());
     if code == HR_COMPONENT_NOT_FOUND {
-        return DecodeError::MissingCodec;
+        return if ext.is_some_and(is_os_builtin_extension) {
+            DecodeError::Corrupt
+        } else {
+            DecodeError::MissingCodec
+        };
     }
     // RAW/JXL candidates reporting UNKNOWNIMAGEFORMAT usually mean no codec
     // recognized the container signature; for JPG/PNG etc. it is a corrupt file.
-    if code == HR_UNKNOWN_IMAGE_FORMAT
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(is_probe_extension)
-    {
+    if code == HR_UNKNOWN_IMAGE_FORMAT && ext.is_some_and(is_probe_extension) {
         return DecodeError::MissingCodec;
     }
     DecodeError::Corrupt
@@ -826,6 +838,18 @@ mod tests {
     fn decode_errors_classify_missing_codec_size_and_corrupt_files() {
         assert_eq!(
             classify_error(HR_COMPONENT_NOT_FOUND, Path::new("a.jpg"), false),
+            DecodeError::Corrupt
+        );
+        assert_eq!(
+            classify_error(HR_COMPONENT_NOT_FOUND, Path::new("b.PNG"), false),
+            DecodeError::Corrupt
+        );
+        assert_eq!(
+            classify_error(HR_COMPONENT_NOT_FOUND, Path::new("a.dng"), false),
+            DecodeError::MissingCodec
+        );
+        assert_eq!(
+            classify_error(HR_COMPONENT_NOT_FOUND, Path::new("a.jxl"), false),
             DecodeError::MissingCodec
         );
         assert_eq!(
