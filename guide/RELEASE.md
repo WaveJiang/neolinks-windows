@@ -29,6 +29,10 @@ pwsh -NoProfile -File .\tools\update-key.ps1 -Action Backup -BackupFile 'E:\offl
 
 在更换电脑后，先检出相同的公开公钥，再使用该加密备份执行 `-Action Restore -BackupFile <备份文件>`，脚本会校验公钥并拒绝覆盖现有私钥。不要上传备份文件或口令。普通贡献者无需持有发布密钥即可构建和测试。
 
+## 自动构建与签名申请准备
+
+[Windows build and verification](https://github.com/WaveJiang/neolinks-windows/actions/workflows/windows-build.yml) 通过 GitHub 标准 Windows x64 runner 从固定源代码构建和测试，短期保存未签名的测试产物及 SHA-256。仅允许读取公开 Windows 源码，不向 Releases 发布，也不接触任何签名密钥。若 SignPath Foundation 后续批准申请，再配置官方可信构建连接、签名策略与人工批准，不应提前声称已获得该服务的签名。
+
 ## 发布顺序（每次实际发版须得到维护者批准）
 
 1. 修改 `Cargo.toml` 的数字版本号并同步锁文件；从已审查的提交构建，测试并生成新的安装器和便携包。

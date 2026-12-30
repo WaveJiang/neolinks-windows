@@ -1,0 +1,72 @@
+name: Windows build and verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# No signing credentials, release publication or write access to the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test Windows x64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ SDK missing' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command link.exe, rc.exe, python.exe -ErrorAction Stop | Select-Object Name, Source
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          $env:RUSTUP_TOOLCHAIN = '1.100.1-x86_64-pc-windows-msvc'
+          # Windows Server may require Media Foundation to run the real video decoder test.
+          Import-Module ServerManager -ErrorAction Stop
+          $mf = Get-WindowsFeature Server-Media-Foundation
+          if ($mf -and !$mf.Installed) {
+            $result = Install-WindowsFeature Server-Media-Foundation
+            if (!$result.Success -or $result.RestartNeeded -eq 'Yes') { throw 'Media Foundation needs a ready runner' }
+          }
+          pwsh -NoProfile -File .\build.ps1
+          if ($LASTEXITCODE) { throw 'Release tests or build failed' }
+      - name: Build unsigned test installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'nsis-3.13-setup.exe'
+          $nsis = Join-Path $env:RUNNER_TEMP 'nsis-3.13'
+          Invoke-WebRequest -Uri 'https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/nsis-3.13-setup.exe/download' -OutFile $installer
+          $sha = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha -ne 'db9a1038bbc0e53fef24f423fd609979bd578e942f1be1198db186d1c42652a3') { throw 'NSIS download hash mismatch' }
+          $setup = Start-Process -FilePath $installer -ArgumentList "/S /D=$nsis" -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw 'NSIS installation failed' }
+          pwsh -NoProfile -File .\build-installer.ps1 -MakeNSIS (Join-Path $nsis 'makensis.exe')
+          if ($LASTEXITCODE) { throw 'Unsigned test installer build failed' }
+      - name: Preserve build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows-x64-${{ github.sha }}
+          path: |
+            outputs/NeoLinks-Windows/
+            outputs/NeoLinks-Windows-Setup-x64-*.exe
+            outputs/NeoLinks-Windows-Setup-x64-*.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
