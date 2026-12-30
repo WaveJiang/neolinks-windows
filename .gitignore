@@ -7,3 +7,10 @@ __pycache__/
 /.idea/
 Thumbs.db
 Desktop.ini
+*.pfx
+*.p12
+*.dpapi
+*.p8
+*.key
+*.pem
+*.pk8

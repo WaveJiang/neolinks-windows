@@ -1909,6 +1909,8 @@ impl Painter {
     unsafe fn overlays(&mut self, m: &Model, l: Layout, p: &Palette) {
         if let Some(text) = m.file_notice {
             self.toast(m, l, p, text, 176.);
+        } else if let Some(text) = m.updates.notice {
+            self.toast(m, l, p, text, 260.);
         } else if m.live.failed {
             self.toast(m, l, p, LIVE_FAILED[m.lang], 332.);
         } else if m.slow {

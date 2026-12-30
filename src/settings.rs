@@ -16,6 +16,7 @@ const DARK: usize = 3;
 const ABOUT: usize = 4;
 const INFO: usize = 5;
 const ANDROID: usize = 6;
+const UPDATE: usize = 7;
 const ANDROID_URL: &str = "https://neolinks.top/#download";
 
 /// User's appearance choice. `System` follows the Windows app color mode;
@@ -59,6 +60,7 @@ pub enum Command {
     Theme(ThemePreference),
     About,
     Android,
+    Update,
     Info,
 }
 
@@ -331,6 +333,7 @@ pub unsafe fn popup(
         )
         .is_ok();
     let ready = attached
+        && AppendMenuW(menu, MF_STRING, UPDATE, &HSTRING::from(strings::UPDATE_CHECK[lang])).is_ok()
         && AppendMenuW(menu, MF_STRING, ANDROID, &HSTRING::from(strings::ANDROID_LINK[lang])).is_ok()
         && AppendMenuW(
             menu,
@@ -364,6 +367,7 @@ pub unsafe fn popup(
         DARK => Some(Command::Theme(ThemePreference::Dark)),
         ABOUT => Some(Command::About),
         ANDROID => Some(Command::Android),
+        UPDATE => Some(Command::Update),
         INFO => Some(Command::Info),
         _ => None,
     }

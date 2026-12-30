@@ -8,9 +8,12 @@ SetCompressor /SOLID zlib
 !define HOME "$LOCALAPPDATA\Programs\NeoLinks Windows"
 !define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\NeoLinksWindows"
 !define SITE "https://wavejiang.github.io/neolinks-windows/"
-!define PAYLOAD "..\outputs\NeoLinks-Windows"
+!define PAYLOAD "..\target\installer"
+!ifdef SIGN_CERT
+  !uninstfinalize '"${SIGN_PWSH}" -NoProfile -NonInteractive -File "${SIGN_SCRIPT}" -SignTool "${SIGN_TOOL}" -CertificateThumbprint ${SIGN_CERT} -Path "%1"' = 0
+!endif
 Name "${APP}"
-OutFile "..\outputs\NeoLinks-Windows-Setup-x64-${VERSION}.exe"
+OutFile "${PAYLOAD}\NeoLinks-Windows-Setup-x64-${VERSION}.exe"
 InstallDir "${HOME}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "${APP}"

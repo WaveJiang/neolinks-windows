@@ -15,6 +15,7 @@ mod playback;
 mod settings;
 mod hover_tip;
 mod info;
+mod update;
 mod view;
 mod viewer_menu;
 mod strings {
@@ -156,6 +157,7 @@ struct Model {
     loading: bool,
     slow: bool,
     file_notice: Option<&'static str>,
+    updates: update::Updater,
     mouse: Point,
     photo: PhotoGesture,
     hold_armed: bool,
@@ -2026,6 +2028,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     // use default processing while an event mutably borrows the viewer.
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
     if let Some(cell) = ptr.as_ref() {
+        if msg == update::READY || (msg == WM_TIMER && wp.0 == update::TIMER) {
+            update::complete(hwnd, cell);
+            return LRESULT(0);
+        }
         if msg == OPEN_ANDROID {
             let lang = cell.borrow().m.lang;
             settings::open_android(hwnd, lang);
@@ -2076,6 +2082,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 Some(settings::Command::About) => settings::about(hwnd, lang),
                 Some(settings::Command::Android) => settings::open_android(hwnd, lang),
+                Some(settings::Command::Update) => update::check(hwnd, cell),
                 Some(settings::Command::Info) => cell.borrow_mut().toggle_info(),
                 None => {}
             }
