@@ -117,4 +117,9 @@ WINDOWS_BATCHES = [
     ('已加入系统「打开方式」列表', 'open_with_registered', 'Added to the system Open with list'),
     ('写入系统「打开方式」失败，请检查权限', 'open_with_failed', 'Could not update Open with settings'),
     ('已为你打开系统「默认应用」设置，请在列表中选择 NeoLinks', 'default_apps_hint', 'Default Apps settings opened. Choose NeoLinks in the list.'),
+    ('后退', 'history_back', 'Back'),
+    ('前进', 'history_forward', 'Forward'),
+    ('幻灯片放映', 'slideshow', 'Slideshow'),
+    ('停止幻灯片放映', 'slideshow_stop', 'Stop slideshow'),
+    ('幻灯片放映已开启（F5 或 Esc 退出）', 'slideshow_hint', 'Slideshow on (F5 or Esc to stop)'),
 ]

@@ -29,7 +29,13 @@ use caption::CaptionAction;
 use hover_tip::{HoverTip, TIP_DELAY_MS};
 use paint::Painter;
 use photos::{Photos, Reply, Request};
-use std::{cell::RefCell, ffi::c_void, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 use view::*;
 use windows::{
     core::{w, Result, BOOL, HSTRING, PCWSTR},
@@ -43,13 +49,24 @@ use windows::{
             },
             Gdi::*,
         },
-        System::{Com::*, LibraryLoader::GetModuleHandleW},
+        System::{
+            Com::*,
+            LibraryLoader::GetModuleHandleW,
+            SystemServices::{
+                GC_PAN, GC_PAN_WITH_SINGLE_FINGER_HORIZONTALLY,
+                GC_PAN_WITH_SINGLE_FINGER_VERTICALLY, GC_ZOOM,
+            },
+        },
         UI::{
             Controls::WM_MOUSELEAVE,
             HiDpi::*,
             Input::{
                 Ime::{ImmAssociateContext, HIMC},
                 KeyboardAndMouse::*,
+                Touch::{
+                    CloseGestureInfoHandle, GetGestureInfo, SetGestureConfig, GESTURECONFIG,
+                    GESTUREINFO, GID_PAN, GID_ZOOM, HGESTUREINFO,
+                },
             },
             Shell::{DragAcceptFiles, HDROP},
             WindowsAndMessaging::*,
@@ -73,6 +90,9 @@ const ANIM: usize = 9;
 const INFO_SLOW: usize = 10;
 const FILE_NOTICE: usize = 11;
 const SORT_SLOW: usize = 12;
+const SLIDESHOW: usize = 15;
+const SLIDESHOW_INTERVAL_MS: u32 = 4000;
+const HISTORY_LIMIT: usize = 256;
 const INFO_REFRESH_DELAY: u32 = 1200;
 const HIDE_DELAY: u32 = 3000;
 const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
@@ -128,6 +148,26 @@ impl FadeAlpha {
     }
 }
 
+fn push_history(stack: &mut Vec<PathBuf>, path: PathBuf) {
+    if stack.last() != Some(&path) {
+        stack.push(path);
+        if stack.len() > HISTORY_LIMIT {
+            let excess = stack.len() - HISTORY_LIMIT;
+            stack.drain(..excess);
+        }
+    }
+}
+
+struct GestureInfoGuard(HGESTUREINFO);
+
+impl Drop for GestureInfoGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseGestureInfoHandle(self.0);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Model {
     lang: usize,
@@ -142,6 +182,11 @@ struct Model {
     theme_pref: settings::ThemePreference,
     system_dark: bool,
     files: Vec<PathBuf>,
+    history_back: Vec<PathBuf>,
+    history_forward: Vec<PathBuf>,
+    pending_history_open: Option<PathBuf>,
+    slideshow: bool,
+    trackpad: TrackpadGesture,
     order: Option<collection::Order>,
     requested_order: Option<collection::Order>,
     sort_slow: bool,
@@ -202,6 +247,40 @@ impl Model {
             self.remember_caption();
         }
         true
+    }
+    fn record_history(&mut self) {
+        let Some(current) = self.files.get(self.index).cloned() else {
+            return;
+        };
+        push_history(&mut self.history_back, current);
+        self.history_forward.clear();
+    }
+    fn take_history_step(
+        &mut self,
+        delta: isize,
+        exists: impl Fn(&Path) -> bool,
+    ) -> Option<PathBuf> {
+        let current = self.files.get(self.index)?.clone();
+        let back = delta < 0;
+        let stack = if back {
+            &mut self.history_back
+        } else {
+            &mut self.history_forward
+        };
+        let mut target = None;
+        while let Some(path) = stack.pop() {
+            if path != current && exists(&path) {
+                target = Some(path);
+                break;
+            }
+        }
+        let target = target?;
+        if back {
+            push_history(&mut self.history_forward, current);
+        } else {
+            push_history(&mut self.history_back, current);
+        }
+        Some(target)
     }
     fn remember_caption(&mut self) {
         self.displayed_caption = self
@@ -929,6 +1008,18 @@ impl App {
         self.m.sort_slow = false;
         match change {
             collection::Change::Open(files, order) => {
+                if files.len() < 2 && self.m.slideshow {
+                    self.m.slideshow = false;
+                    let _ = KillTimer(Some(self.hwnd), SLIDESHOW);
+                }
+                let from_history = self
+                    .m
+                    .pending_history_open
+                    .take()
+                    .is_some_and(|target| files.first() == Some(&target));
+                if !from_history && files.first() != self.m.files.get(self.m.index) {
+                    self.m.record_history();
+                }
                 if let Some(dir) = files.first().and_then(|path| path.parent()) {
                     settings::save_last_dir(dir);
                 }
@@ -947,6 +1038,10 @@ impl App {
                 }
             }
             collection::Change::Empty => {
+                if self.m.slideshow {
+                    self.m.slideshow = false;
+                    let _ = KillTimer(Some(self.hwnd), SLIDESHOW);
+                }
                 self.m.file_notice = Some(strings::NO_IMAGES[self.m.lang]);
                 SetTimer(Some(self.hwnd), FILE_NOTICE, 2400, None);
             }
@@ -974,6 +1069,7 @@ impl App {
         m.recompute_viewport();
         m.slow = false;
         m.photo = PhotoGesture::default();
+        m.trackpad.reset();
         if let Some(edge) = m.edge_press.take() {
             m.press_up(edge, Instant::now());
         }
@@ -1053,8 +1149,44 @@ impl App {
             redraw(self.hwnd);
             return;
         }
+        self.m.record_history();
         self.m.index = index;
         self.load(filmstrip::Follow::Ensure);
+    }
+
+    unsafe fn go_history(&mut self, delta: isize) {
+        let Some(target) = self.m.take_history_step(delta, |path| path.is_file()) else {
+            return;
+        };
+        self.m.suppress_tip(self.hwnd);
+        if let Some(index) = self.m.files.iter().position(|path| *path == target) {
+            self.m.index = index;
+            self.load(filmstrip::Follow::Center);
+        } else {
+            // Target belongs to another folder: reopen it and let the folder
+            // scan reorder around it, without pushing a new history entry.
+            self.m.pending_history_open = Some(target.clone());
+            self.library.open(vec![target]);
+            self.m.show_chrome(self.hwnd);
+            redraw(self.hwnd);
+        }
+    }
+
+    unsafe fn toggle_slideshow(&mut self) {
+        let m = &mut self.m;
+        let _ = KillTimer(Some(self.hwnd), SLIDESHOW);
+        m.file_notice = None;
+        let _ = KillTimer(Some(self.hwnd), FILE_NOTICE);
+        if m.slideshow {
+            m.slideshow = false;
+        } else if m.files.len() > 1 {
+            m.slideshow = true;
+            SetTimer(Some(self.hwnd), SLIDESHOW, SLIDESHOW_INTERVAL_MS, None);
+            m.file_notice = Some(strings::SLIDESHOW_HINT[m.lang]);
+            SetTimer(Some(self.hwnd), FILE_NOTICE, 2200, None);
+        }
+        m.show_chrome(self.hwnd);
+        redraw(self.hwnd);
     }
 
     fn prefetch_neighbors(&self) {
@@ -1168,6 +1300,14 @@ impl App {
             }
             return;
         }
+        if matches!(action, Back | Forward) {
+            self.go_history(if action == Back { -1 } else { 1 });
+            return;
+        }
+        if action == Slideshow {
+            self.toggle_slideshow();
+            return;
+        }
         let m = &mut self.m;
         if matches!(action, Rotate | Actual | Fit | In | Out) {
             m.zoom_motion.cancel();
@@ -1203,6 +1343,8 @@ impl App {
                 }
             }
             Open | OpenFolder => {
+                m.slideshow = false;
+                let _ = KillTimer(Some(self.hwnd), SLIDESHOW);
                 m.live.stop();
                 let _ = PostMessageW(
                     Some(self.hwnd),
@@ -1218,9 +1360,14 @@ impl App {
                 let _ = PostMessageW(Some(self.hwnd), TOGGLE, WPARAM(0), LPARAM(0));
             }
             Prev | Next if m.files.len() > 1 => {
+                self.m.record_history();
+                let m = &mut self.m;
                 let n = m.files.len();
                 m.index = (m.index + if action == Next { 1 } else { n - 1 }) % n;
                 self.load(filmstrip::Follow::Center);
+                if self.m.slideshow {
+                    SetTimer(Some(self.hwnd), SLIDESHOW, SLIDESHOW_INTERVAL_MS, None);
+                }
             }
             Rotate => v.rotate(),
             Actual => v.zoom(1., v.center()),
@@ -1233,6 +1380,23 @@ impl App {
     }
     unsafe fn key(&mut self, key: u16, repeat: bool) -> bool {
         use Action::*;
+        if GetKeyState(VK_MENU.0 as i32) < 0 {
+            match VIRTUAL_KEY(key) {
+                VK_LEFT => {
+                    if !repeat {
+                        self.go_history(-1);
+                    }
+                    return true;
+                }
+                VK_RIGHT => {
+                    if !repeat {
+                        self.go_history(1);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if GetKeyState(VK_CONTROL.0 as i32) < 0 {
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let command = match VIRTUAL_KEY(key) {
@@ -1267,7 +1431,9 @@ impl App {
             VK_G => Film,
             VK_S if self.m.files.len() > 1 => Sort,
             VK_I => Info,
+            VK_ESCAPE if self.m.slideshow => Slideshow,
             VK_ESCAPE if self.m.info.is_open() => Info,
+            VK_F5 => Slideshow,
             VK_L if self.m.live.clip.is_some() => Live,
             VK_P if self.m.gif.animated => Gif,
             VK_M if self.m.live.clip.is_some() => Mute,
@@ -1547,6 +1713,26 @@ impl App {
                     let l = m.layout();
                     m.info.sync_layout(l, m.lang);
                     m.sync_anim_timer(hwnd);
+                } else if wp.0 == SLIDESHOW && m.slideshow {
+                    let mut advanced = false;
+                    if m.files.len() > 1 && m.image_ready() && !m.live.active() {
+                        let next = (m.index + 1) % m.files.len();
+                        m.index = next;
+                        self.load(filmstrip::Follow::Center);
+                        advanced = true;
+                    }
+                    if self.m.slideshow {
+                        SetTimer(
+                            Some(hwnd),
+                            SLIDESHOW,
+                            if advanced {
+                                SLIDESHOW_INTERVAL_MS
+                            } else {
+                                1000
+                            },
+                            None,
+                        );
+                    }
                 }
                 redraw(hwnd);
             }
@@ -1572,10 +1758,71 @@ impl App {
             WM_EXITSIZEMOVE => {
                 save_window_memory(hwnd, m.saved.as_ref());
             }
-            WM_KEYDOWN => {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 if !self.key(wp.0 as u16, lp.0 & (1 << 30) != 0) {
                     return None;
                 }
+            }
+            WM_XBUTTONDOWN => {
+                m.suppress_tip(hwnd);
+                return Some(LRESULT(1));
+            }
+            WM_XBUTTONUP => {
+                let button = ((wp.0 >> 16) & 0xffff) as u16;
+                if button == XBUTTON1 {
+                    self.go_history(-1);
+                } else if button == XBUTTON2 {
+                    self.go_history(1);
+                }
+                return Some(LRESULT(1));
+            }
+            WM_GESTURE => {
+                let handle = HGESTUREINFO(lp.0 as _);
+                let mut gi = GESTUREINFO {
+                    cbSize: size_of::<GESTUREINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetGestureInfo(handle, &mut gi).is_err() {
+                    return Some(LRESULT(0));
+                }
+                let _guard = GestureInfoGuard(handle);
+                let mut client = POINT {
+                    x: gi.ptsLocation.x as i32,
+                    y: gi.ptsLocation.y as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut client);
+                let (pan, zoom) = m.trackpad.handle(
+                    gi.dwID,
+                    gi.dwFlags,
+                    Point(gi.ptsLocation.x as f32, gi.ptsLocation.y as f32),
+                    gi.ullArguments,
+                );
+                if m.image_ready() && !m.live.active() {
+                    m.suppress_tip(hwnd);
+                    m.last_clean_photo_click = false;
+                    if zoom.is_some() || pan != Point(0., 0.) {
+                        m.zoom_motion.cancel();
+                        m.photo = PhotoGesture::default();
+                        m.hold_armed = false;
+                        let _ = KillTimer(Some(hwnd), HOLD);
+                    }
+                    let mut changed = false;
+                    if let Some(ratio) = zoom {
+                        let anchor = m.view_point(Point(client.x as f32, client.y as f32));
+                        m.view.zoom(m.view.scale() * ratio, anchor);
+                        changed = true;
+                    }
+                    if pan != Point(0., 0.) {
+                        m.view.pan.0 += pan.0;
+                        m.view.pan.1 += pan.1;
+                        m.view.constrain();
+                        changed = true;
+                    }
+                    if changed {
+                        redraw(hwnd);
+                    }
+                }
+                return Some(LRESULT(0));
             }
             WM_MOUSEWHEEL => {
                 let mut anchor = POINT {
@@ -2313,6 +2560,22 @@ unsafe fn run() -> Result<()> {
     )?;
     // Only the canvas has no text input. Leave the system picker IME intact.
     let _ = ImmAssociateContext(hwnd, HIMC::default());
+    // Enable pinch zoom and two-finger pan via WM_GESTURE while keeping
+    // single-finger touch on the mouse-emulated drag / Live long-press path.
+    let gesture_configs = [
+        GESTURECONFIG {
+            dwID: GID_ZOOM,
+            dwWant: GC_ZOOM.0,
+            dwBlock: 0,
+        },
+        GESTURECONFIG {
+            dwID: GID_PAN,
+            dwWant: GC_PAN.0,
+            dwBlock: GC_PAN_WITH_SINGLE_FINGER_HORIZONTALLY.0
+                | GC_PAN_WITH_SINGLE_FINGER_VERTICALLY.0,
+        },
+    ];
+    let _ = SetGestureConfig(hwnd, 0, &gesture_configs, size_of::<GESTURECONFIG>() as u32);
     let photos = photos::worker(hwnd);
     let info = info::worker(hwnd);
     let system_dark = settings::system_dark();
@@ -2388,6 +2651,77 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn history_stacks_branch_like_a_browser() {
+        let mut m = Model::default();
+        m.files = vec!["a.jpg".into(), "b.jpg".into(), "c.jpg".into()];
+        // a -> b -> c navigation pushes a then b onto the back stack.
+        m.index = 0;
+        m.record_history();
+        m.index = 1;
+        m.record_history();
+        m.index = 2;
+        assert_eq!(
+            m.history_back,
+            vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")]
+        );
+        assert!(m.history_forward.is_empty());
+
+        // Two Back steps land on b then a, pushing visited files forward.
+        assert_eq!(
+            m.take_history_step(-1, |_| true),
+            Some(PathBuf::from("b.jpg"))
+        );
+        m.index = 1;
+        assert_eq!(
+            m.take_history_step(-1, |_| true),
+            Some(PathBuf::from("a.jpg"))
+        );
+        m.index = 0;
+        assert_eq!(
+            m.history_forward,
+            vec![PathBuf::from("c.jpg"), PathBuf::from("b.jpg")]
+        );
+
+        // Forward from a lands on b; a fresh manual navigation clears forward.
+        assert_eq!(
+            m.take_history_step(1, |_| true),
+            Some(PathBuf::from("b.jpg"))
+        );
+        m.index = 1;
+        m.record_history();
+        assert!(m.history_forward.is_empty());
+        assert_eq!(
+            m.history_back,
+            vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")]
+        );
+
+        // Entries equal to the current file are skipped, as are missing files.
+        m.history_back = vec![
+            PathBuf::from("missing.jpg"),
+            PathBuf::from("a.jpg"),
+            PathBuf::from("b.jpg"),
+        ];
+        m.index = 1;
+        assert_eq!(
+            m.take_history_step(-1, |p| p != Path::new("missing.jpg")),
+            Some(PathBuf::from("a.jpg"))
+        );
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn history_stack_is_capped() {
+        let mut m = Model::default();
+        for i in 0..(HISTORY_LIMIT + 40) {
+            m.files.push(format!("{i}.jpg").into());
+            m.index = i;
+            m.record_history();
+        }
+        assert_eq!(m.history_back.len(), HISTORY_LIMIT);
+    }
 
     #[test]
     fn empty_welcome_has_no_promo_hit_area() {

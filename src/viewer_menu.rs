@@ -51,9 +51,18 @@ impl Menu {
             menu.groups.push(view);
         }
         let mut commands = vec![Open, OpenFolder];
+        if !m.history_back.is_empty() {
+            commands.push(Back);
+        }
+        if !m.history_forward.is_empty() {
+            commands.push(Forward);
+        }
         if m.files.len() > 1 {
             commands.push(Film);
             commands.push(Sort);
+        }
+        if m.files.len() > 1 || m.slideshow {
+            commands.push(Slideshow);
         }
         if !m.error && !m.files.is_empty() {
             commands.push(Info);
@@ -78,6 +87,9 @@ impl Menu {
         if m.gif.animated && !m.gif.paused && !m.gif.ended {
             menu.checked.push(Gif);
         }
+        if m.slideshow {
+            menu.checked.push(Slideshow);
+        }
         menu
     }
 
@@ -98,6 +110,8 @@ impl Menu {
                         title = strings::GIF_PAUSE[self.lang];
                     } else if action == Gif && self.gif_ended {
                         title = strings::GIF_REPLAY[self.lang];
+                    } else if action == Slideshow && active {
+                        title = strings::SLIDESHOW_STOP[self.lang];
                     }
                     let title = if key.is_empty() {
                         title.to_owned()

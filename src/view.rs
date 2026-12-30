@@ -212,6 +212,63 @@ pub const CONTROLS_FADE_MS: f32 = 300.;
 pub const PRESSED_ICON_SCALE: f32 = 0.84;
 pub const LIVE_BADGE_MS: f32 = 1000.;
 pub const DRAG_SLOP: f32 = 4.;
+
+/// Independent state for `WM_GESTURE` pan and pinch streams, since Windows can
+/// interleave `GID_PAN` and `GID_ZOOM` messages for the same two-finger motion.
+/// Returns physical-pixel pan delta and an optional multiplicative zoom ratio.
+#[derive(Default, Debug)]
+pub struct TrackpadGesture {
+    pan_last: Option<Point>,
+    pinch_dist: Option<f32>,
+}
+
+impl TrackpadGesture {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn handle(
+        &mut self,
+        id: u32,
+        flags: u32,
+        screen: Point,
+        distance: u64,
+    ) -> (Point, Option<f32>) {
+        use windows::Win32::UI::{
+            Input::Touch::{GID_PAN, GID_ZOOM},
+            WindowsAndMessaging::{GF_BEGIN, GF_END},
+        };
+        let end = flags & GF_END != 0;
+        if id == GID_PAN.0 {
+            let prev = if flags & GF_BEGIN != 0 {
+                None
+            } else {
+                self.pan_last
+            };
+            self.pan_last = if end { None } else { Some(screen) };
+            if let Some(prev) = prev {
+                return (Point(screen.0 - prev.0, screen.1 - prev.1), None);
+            }
+        } else if id == GID_ZOOM.0 {
+            let dist = distance as f32;
+            if dist.is_finite() && dist >= 1. {
+                let prev = if flags & GF_BEGIN != 0 {
+                    None
+                } else {
+                    self.pinch_dist
+                };
+                self.pinch_dist = if end { None } else { Some(dist) };
+                if let Some(prev) = prev {
+                    let ratio = dist / prev;
+                    if ratio.is_finite() && ratio > 0. {
+                        return (Point(0., 0.), Some(ratio));
+                    }
+                }
+            }
+        }
+        (Point(0., 0.), None)
+    }
+}
 const BUTTON_HEIGHT: f32 = 36.;
 const COMPACT_BUTTON_HEIGHT: f32 = 34.;
 const EDGE_MARGIN: f32 = 10.;
@@ -372,11 +429,14 @@ pub enum Action {
     RevealFile,
     OpenFolder,
     Sort,
+    Back,
+    Forward,
+    Slideshow,
 }
 use Action::*;
 
 impl Action {
-    pub const COUNT: usize = Sort as usize + 1;
+    pub const COUNT: usize = Slideshow as usize + 1;
     pub fn index(self) -> usize {
         self as usize
     }
@@ -406,6 +466,9 @@ impl Action {
             RevealFile => (REVEAL_FILE, "Ctrl+Shift+E"),
             OpenFolder => (OPEN_FOLDER, "Ctrl+Shift+O"),
             Sort => (SORT_PHOTOS, "S"),
+            Back => (HISTORY_BACK, "Alt+←"),
+            Forward => (HISTORY_FORWARD, "Alt+→"),
+            Slideshow => (SLIDESHOW, "F5"),
         };
         (name[lang], key)
     }
@@ -725,6 +788,29 @@ mod tests {
             assert_eq!(l.hit(Point(b.x + b.width * 0.49, b.y)), Some(b.action));
         }
     }
+    #[test]
+    fn trackpad_pinch_and_pan_track_interleaved_streams() {
+        use windows::Win32::UI::{
+            Input::Touch::{GID_PAN, GID_ZOOM},
+            WindowsAndMessaging::{GF_BEGIN, GF_END},
+        };
+        let mut g = TrackpadGesture::default();
+        let (d, z) = g.handle(GID_ZOOM.0, GF_BEGIN, Point(100., 100.), 200);
+        assert_eq!(d, Point(0., 0.));
+        assert_eq!(z, None);
+        // Pan arrives in the middle of a pinch without resetting pinch distance.
+        g.handle(GID_PAN.0, GF_BEGIN, Point(100., 100.), 0);
+        let (d, _) = g.handle(GID_PAN.0, 0, Point(130., 120.), 0);
+        assert_eq!(d, Point(30., 20.));
+        let (_, z) = g.handle(GID_ZOOM.0, 0, Point(130., 120.), 300);
+        assert!((z.unwrap() - 1.5).abs() < 1e-6);
+        g.handle(GID_ZOOM.0, GF_END, Point(130., 120.), 300);
+        g.handle(GID_PAN.0, GF_END, Point(130., 120.), 0);
+        // After ending, a fresh pinch of the same distance starts from baseline.
+        let (_, z) = g.handle(GID_ZOOM.0, 0, Point(130., 120.), 300);
+        assert_eq!(z, None);
+    }
+
     #[test]
     fn gesture_distinguishes_click_drag_and_long_press() {
         let mut click = PhotoGesture::begin(Point(100., 100.), DRAG_SLOP);

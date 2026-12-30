@@ -353,7 +353,10 @@ fn action_icon(action: Action, full: bool, dark: bool) -> Option<usize> {
         | Action::Sort
         | Action::CopyName
         | Action::CopyPath
-        | Action::RevealFile => None,
+        | Action::RevealFile
+        | Action::Slideshow => None,
+        Action::Back => Some(I_CHEVRON_LEFT),
+        Action::Forward => Some(I_CHEVRON_RIGHT),
     }
 }
 
