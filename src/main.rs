@@ -19,6 +19,7 @@ mod playback;
 mod settings;
 mod shell_integration;
 mod single_window;
+mod uia;
 mod update;
 mod view;
 mod viewer_menu;
@@ -982,6 +983,7 @@ struct App {
     library: collection::Library,
     info: info::InfoReader,
     watcher: watch::DirectoryWatcher,
+    uia: uia::Shared,
 }
 
 unsafe fn redraw(hwnd: HWND) {
@@ -2129,6 +2131,25 @@ impl App {
         let p = Point(lp.0 as i16 as f32, (lp.0 >> 16) as i16 as f32);
         let m = &mut self.m;
         match msg {
+            uia::UIA_INVOKE => {
+                if let Some(action) = Action::from_index(wp.0) {
+                    self.act(action);
+                }
+                return Some(LRESULT(0));
+            }
+            uia::UIA_FOCUS => {
+                if uia::is_root_focus_target(wp.0) {
+                    uia::focus_window(hwnd);
+                    m.focus = None;
+                } else if let Some(action) = uia::focus_target_action(wp.0) {
+                    if m.focusables().iter().any(|b| b.action == action) {
+                        m.focus = Some(action);
+                        m.show_chrome(hwnd);
+                    }
+                }
+                redraw(hwnd);
+                return Some(LRESULT(0));
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
@@ -2140,6 +2161,7 @@ impl App {
                     .as_mut()
                     .is_none_or(|renderer| renderer.draw(m).is_err());
                 let _ = EndPaint(hwnd, &ps);
+                uia::update_snapshot(&self.uia, m, hwnd);
                 if failed {
                     self.painter = None;
                     if m.live.active() {
@@ -2951,6 +2973,7 @@ unsafe fn nc_calc_size(hwnd: HWND, lp: LPARAM) -> LRESULT {
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_DESTROY => {
+            uia::cleanup_window(hwnd);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
             if let Some(cell) = ptr.as_ref() {
                 if let Ok(app) = cell.try_borrow() {
@@ -2995,6 +3018,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     // use default processing while an event mutably borrows the viewer.
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
     if let Some(cell) = ptr.as_ref() {
+        if msg == WM_GETOBJECT {
+            if let Ok(app) = cell.try_borrow_mut() {
+                uia::update_snapshot(&app.uia, &app.m, hwnd);
+                if let Some(result) = uia::handle_get_object(&app.uia, hwnd, wp, lp) {
+                    return result;
+                }
+            } else if lp.0 as i32 == -25 {
+                return LRESULT(0);
+            }
+        }
         if msg == update::READY || (msg == WM_TIMER && wp.0 == update::TIMER) {
             update::complete(hwnd, cell);
             return LRESULT(0);
@@ -3231,11 +3264,13 @@ unsafe fn run() -> Result<()> {
         library: collection::Library::new(hwnd),
         info,
         watcher: watch::DirectoryWatcher::new(hwnd),
+        uia: uia::shared(),
     });
     if let Some(order) = settings::load_order() {
         app.borrow().library.set_preferred(order);
     }
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, &app as *const _ as isize);
+    uia::update_snapshot(&app.borrow().uia, &app.borrow().m, hwnd);
     DragAcceptFiles(hwnd, true);
     app.borrow().library.open(cli_paths);
     let _ = ShowWindow(

@@ -452,8 +452,16 @@ use Action::*;
 
 impl Action {
     pub const COUNT: usize = OpenMap as usize + 1;
+    pub const ALL: [Action; Self::COUNT] = [
+        Live, Gif, Mute, Open, Film, Prev, Next, Out, Actual, In, Fit, Rotate, Full, Theme, Info,
+        More, CopyImage, CopyName, CopyPath, RevealFile, OpenFolder, Sort, Back, Forward,
+        Slideshow, Delete, Rename, CloseInfo, OpenMap,
+    ];
     pub fn index(self) -> usize {
         self as usize
+    }
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
     }
     pub fn caption(self, lang: usize, full: bool, dark: bool) -> (&'static str, &'static str) {
         let (name, key) = match self {
@@ -765,6 +773,15 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn action_from_index_round_trips_every_variant() {
+        for i in 0..Action::COUNT {
+            let action = Action::from_index(i).expect("in-bounds action index");
+            assert_eq!(action.index(), i);
+        }
+        assert_eq!(Action::from_index(Action::COUNT), None);
+        assert_eq!(Action::from_index(usize::MAX), None);
+    }
     #[test]
     fn controls_fade_between_visible_and_idle_hidden() {
         assert_eq!(CONTROLS_FADE_MS, 300.);
