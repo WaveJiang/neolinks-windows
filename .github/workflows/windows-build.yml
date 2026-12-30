@@ -34,6 +34,13 @@ jobs:
       - name: Format and lint checks
         run: |
           $ErrorActionPreference = 'Stop'
+          # clippy runs build.rs which compiles viewer.rc with Windows SDK rc.exe;
+          # load VS DevShell so rc.exe/link.exe are on PATH (same as build step).
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ SDK missing' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command python.exe, rc.exe -ErrorAction Stop | Select-Object Name, Source
           $env:RUSTUP_TOOLCHAIN = '1.101.0-x86_64-pc-windows-msvc'
           cargo fmt --all -- --check
           if ($LASTEXITCODE) { throw 'Formatting check failed' }
