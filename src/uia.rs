@@ -5,7 +5,10 @@
 //! `Arc<Mutex<UiaSnapshot>>` of plain Rust data and post `WM_APP` messages back to
 //! the UI thread for Invoke and SetFocus actions.
 
-use crate::{view::Action, Model};
+use crate::{
+    view::{Action, ControlId},
+    Model,
+};
 use std::{
     ffi::c_void,
     mem::offset_of,
@@ -73,7 +76,7 @@ extern "system" {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct UiaNode {
-    pub action_index: u32,
+    pub control_index: u32,
     pub automation_id: String,
     pub name: String,
     pub enabled: bool,
@@ -91,24 +94,24 @@ pub(crate) struct UiaSnapshot {
 }
 
 impl UiaSnapshot {
-    fn position_of(&self, action_index: u32) -> Option<usize> {
+    fn position_of(&self, control_index: u32) -> Option<usize> {
         self.nodes
             .iter()
-            .position(|n| n.action_index == action_index)
+            .position(|n| n.control_index == control_index)
     }
 
-    fn node(&self, action_index: u32) -> Option<UiaNode> {
+    fn node(&self, control_index: u32) -> Option<UiaNode> {
         self.nodes
             .iter()
-            .find(|n| n.action_index == action_index)
+            .find(|n| n.control_index == control_index)
             .cloned()
     }
 
     /// Adjacent node action without wrapping at either end.
-    fn sibling_action(&self, action_index: u32, step: isize) -> Option<u32> {
-        let pos = self.position_of(action_index)?;
+    fn sibling_control(&self, control_index: u32, step: isize) -> Option<u32> {
+        let pos = self.position_of(control_index)?;
         let next = pos.checked_add_signed(step)?;
-        self.nodes.get(next).map(|n| n.action_index)
+        self.nodes.get(next).map(|n| n.control_index)
     }
 
     fn hit_test(&self, x: f64, y: f64) -> Option<u32> {
@@ -124,7 +127,7 @@ impl UiaSnapshot {
                 && y >= r.top
                 && y < r.top + r.height
             {
-                Some(n.action_index)
+                Some(n.control_index)
             } else {
                 None
             }
@@ -177,6 +180,17 @@ pub(crate) fn action_key(action: Action) -> &'static str {
         Action::Rename => "Rename",
         Action::CloseInfo => "CloseInfo",
         Action::OpenMap => "OpenMap",
+        Action::Retry => "Retry",
+    }
+}
+
+/// Stable AutomationId suffix for a unique control slot. Error-card controls
+/// get their own ids so they cannot alias same-action toolbar buttons.
+pub(crate) fn control_key(id: ControlId) -> &'static str {
+    match id {
+        ControlId::Action(action) => action_key(action),
+        ControlId::ErrorRetry => "ErrorRetry",
+        ControlId::ErrorNext => "ErrorNext",
     }
 }
 
@@ -215,8 +229,8 @@ pub(crate) fn build_snapshot(m: &Model, hwnd: HWND) -> UiaSnapshot {
             );
             let offscreen = !stays_visible && !layout_empty && chrome_alpha <= 0.01;
             UiaNode {
-                action_index: b.action.index() as u32,
-                automation_id: format!("NeoLinks.Button.{}", action_key(b.action)),
+                control_index: b.id.index() as u32,
+                automation_id: format!("NeoLinks.Button.{}", control_key(b.id)),
                 name: b.action.caption(lang, full, dark).0.to_string(),
                 enabled: true,
                 offscreen,
@@ -235,7 +249,7 @@ pub(crate) fn build_snapshot(m: &Model, hwnd: HWND) -> UiaSnapshot {
         window_rect,
         window_name: "NeoLinks".to_string(),
         window_focused,
-        focused: m.focus.map(|a| a.index() as u32),
+        focused: m.focus.map(|id| id.index() as u32),
         nodes,
     }
 }
@@ -252,7 +266,7 @@ struct Provider {
     root_vtbl: &'static IRawElementProviderFragmentRoot_Vtbl,
     refs: AtomicU32,
     is_root: bool,
-    action_index: u32,
+    control_index: u32,
     hwnd: HWND,
     shared: Shared,
     fallback: UiaNode,
@@ -303,7 +317,7 @@ fn new_root(hwnd: HWND, shared: Shared) -> *mut Provider {
         root_vtbl: &ROOT_VTBL,
         refs: AtomicU32::new(1),
         is_root: true,
-        action_index: 0,
+        control_index: 0,
         hwnd,
         shared,
         fallback: root_fallback_node(),
@@ -311,14 +325,14 @@ fn new_root(hwnd: HWND, shared: Shared) -> *mut Provider {
 }
 
 fn new_button(hwnd: HWND, shared: Shared, fallback: UiaNode) -> *mut Provider {
-    let action_index = fallback.action_index;
+    let control_index = fallback.control_index;
     Box::into_raw(Box::new(Provider {
         simple_vtbl: &SIMPLE_VTBL,
         frag_vtbl: &FRAG_VTBL,
         root_vtbl: &ROOT_VTBL,
         refs: AtomicU32::new(1),
         is_root: false,
-        action_index,
+        control_index,
         hwnd,
         shared,
         fallback,
@@ -327,7 +341,7 @@ fn new_button(hwnd: HWND, shared: Shared, fallback: UiaNode) -> *mut Provider {
 
 fn root_fallback_node() -> UiaNode {
     UiaNode {
-        action_index: u32::MAX,
+        control_index: u32::MAX,
         automation_id: WINDOW_AUTOMATION_ID.to_string(),
         name: "NeoLinks".to_string(),
         enabled: true,
@@ -336,15 +350,15 @@ fn root_fallback_node() -> UiaNode {
     }
 }
 
-fn button_from_snapshot(hwnd: HWND, shared: &Shared, action_index: u32) -> Option<*mut Provider> {
-    let node = lock_snapshot(shared).node(action_index)?;
+fn button_from_snapshot(hwnd: HWND, shared: &Shared, control_index: u32) -> Option<*mut Provider> {
+    let node = lock_snapshot(shared).node(control_index)?;
     Some(new_button(hwnd, shared.clone(), node))
 }
 
 fn property_variant(p: &Provider, snapshot: &UiaSnapshot, property: i32) -> Option<VARIANT> {
     let node_prop = !p.is_root;
     let node = if node_prop {
-        snapshot.node(p.action_index)
+        snapshot.node(p.control_index)
     } else {
         None
     };
@@ -397,7 +411,7 @@ fn property_variant(p: &Provider, snapshot: &UiaSnapshot, property: i32) -> Opti
         x if x == UIA_HasKeyboardFocusPropertyId.0 => Some(VARIANT::from(if p.is_root {
             snapshot.window_focused && snapshot.focused.is_none()
         } else {
-            snapshot.focused == Some(p.action_index)
+            snapshot.focused == Some(p.control_index)
         })),
         x if x == UIA_NativeWindowHandlePropertyId.0 && p.is_root => {
             Some(VARIANT::from(p.hwnd.0 as isize as i32))
@@ -535,7 +549,7 @@ unsafe extern "system" fn get_pattern_provider(
             vtbl: &INVOKE_VTBL,
             refs: AtomicU32::new(1),
             hwnd: (*base).hwnd,
-            action_index: (*base).action_index,
+            control_index: (*base).control_index,
         }));
         out.write(invoke.cast::<c_void>());
     }
@@ -592,16 +606,19 @@ unsafe extern "system" fn frag_navigate(
     let d = direction.0;
     if (*base).is_root {
         if d == NavigateDirection_FirstChild.0 {
-            let first = lock_snapshot(&shared).nodes.first().map(|n| n.action_index);
-            if let Some(action_index) = first {
-                if let Some(btn) = button_from_snapshot(hwnd, &shared, action_index) {
+            let first = lock_snapshot(&shared)
+                .nodes
+                .first()
+                .map(|n| n.control_index);
+            if let Some(control_index) = first {
+                if let Some(btn) = button_from_snapshot(hwnd, &shared, control_index) {
                     out.write(frag_ptr(btn));
                 }
             }
         } else if d == NavigateDirection_LastChild.0 {
-            let last = lock_snapshot(&shared).nodes.last().map(|n| n.action_index);
-            if let Some(action_index) = last {
-                if let Some(btn) = button_from_snapshot(hwnd, &shared, action_index) {
+            let last = lock_snapshot(&shared).nodes.last().map(|n| n.control_index);
+            if let Some(control_index) = last {
+                if let Some(btn) = button_from_snapshot(hwnd, &shared, control_index) {
                     out.write(frag_ptr(btn));
                 }
             }
@@ -617,7 +634,7 @@ unsafe extern "system" fn frag_navigate(
         } else {
             -1
         };
-        let next_action = lock_snapshot(&shared).sibling_action((*base).action_index, step);
+        let next_action = lock_snapshot(&shared).sibling_control((*base).control_index, step);
         if let Some(next_action) = next_action {
             if let Some(btn) = button_from_snapshot(hwnd, &shared, next_action) {
                 out.write(frag_ptr(btn));
@@ -657,7 +674,7 @@ unsafe extern "system" fn frag_runtime_id(this: *mut c_void, out: *mut *mut SAFE
     let id = if base.is_root {
         ROOT_RUNTIME_ID
     } else {
-        BUTTON_RUNTIME_BASE.saturating_add(base.action_index as i32)
+        BUTTON_RUNTIME_BASE.saturating_add(base.control_index as i32)
     };
     unsafe { write_runtime_id(id, out) }
 }
@@ -675,7 +692,7 @@ unsafe extern "system" fn frag_bounding_rectangle(this: *mut c_void, out: *mut U
         snapshot.window_rect
     } else {
         snapshot
-            .node(base.action_index)
+            .node(base.control_index)
             .map(|n| n.rect)
             .unwrap_or(base.fallback.rect)
     };
@@ -709,7 +726,7 @@ unsafe extern "system" fn frag_set_focus(this: *mut c_void) -> HRESULT {
     let target = if base.is_root {
         ROOT_FOCUS_SENTINEL as usize
     } else {
-        base.action_index as usize
+        base.control_index as usize
     };
     unsafe { post_uia_message(base.hwnd, UIA_FOCUS, target) }
 }
@@ -752,8 +769,8 @@ unsafe extern "system" fn root_element_from_point(
     let hwnd = (*base).hwnd;
     let shared = (*base).shared.clone();
     let hit = lock_snapshot(&shared).hit_test(x, y);
-    if let Some(action_index) = hit {
-        if let Some(btn) = button_from_snapshot(hwnd, &shared, action_index) {
+    if let Some(control_index) = hit {
+        if let Some(btn) = button_from_snapshot(hwnd, &shared, control_index) {
             out.write(frag_ptr(btn));
             return S_OK_VALUE;
         }
@@ -776,8 +793,8 @@ unsafe extern "system" fn root_get_focus(this: *mut c_void, out: *mut *mut c_voi
         let snap = lock_snapshot(&base.shared);
         (snap.focused, snap.window_focused)
     };
-    if let Some(action_index) = focused {
-        if let Some(btn) = button_from_snapshot(base.hwnd, &base.shared, action_index) {
+    if let Some(control_index) = focused {
+        if let Some(btn) = button_from_snapshot(base.hwnd, &base.shared, control_index) {
             out.write(frag_ptr(btn));
         }
     } else if window_focused {
@@ -835,7 +852,7 @@ struct Invoke {
     vtbl: &'static IInvokeProvider_Vtbl,
     refs: AtomicU32,
     hwnd: HWND,
-    action_index: u32,
+    control_index: u32,
 }
 
 unsafe extern "system" fn invoke_qi(
@@ -892,7 +909,7 @@ unsafe extern "system" fn invoke_invoke(this: *mut c_void) -> HRESULT {
         return E_POINTER;
     }
     let invoke = unsafe { &*this.cast::<Invoke>() };
-    unsafe { post_uia_message(invoke.hwnd, UIA_INVOKE, invoke.action_index as usize) }
+    unsafe { post_uia_message(invoke.hwnd, UIA_INVOKE, invoke.control_index as usize) }
 }
 
 static INVOKE_VTBL: IInvokeProvider_Vtbl = IInvokeProvider_Vtbl {
@@ -936,11 +953,11 @@ pub(crate) fn is_root_focus_target(wp: usize) -> bool {
     wp as u32 == ROOT_FOCUS_SENTINEL
 }
 
-pub(crate) fn focus_target_action(wp: usize) -> Option<Action> {
+pub(crate) fn focus_target_control(wp: usize) -> Option<ControlId> {
     if is_root_focus_target(wp) {
         None
     } else {
-        Action::from_index(wp)
+        ControlId::from_index(wp)
     }
 }
 
@@ -957,10 +974,10 @@ mod tests {
         let nodes = [(10u32, "A"), (11, "B"), (12, "C")]
             .into_iter()
             .enumerate()
-            .map(|(i, (action_index, name))| {
+            .map(|(i, (control_index, name))| {
                 let left = 100. + i as f64 * 50.;
                 UiaNode {
-                    action_index,
+                    control_index,
                     automation_id: format!("NeoLinks.Button.{name}"),
                     name: name.to_string(),
                     enabled: true,
@@ -988,9 +1005,9 @@ mod tests {
         }
     }
 
-    fn button_fallback(action_index: u32, name: &str, left: f64) -> UiaNode {
+    fn button_fallback(control_index: u32, name: &str, left: f64) -> UiaNode {
         UiaNode {
-            action_index,
+            control_index,
             automation_id: format!("NeoLinks.Button.{name}"),
             name: name.to_string(),
             enabled: true,
@@ -1041,12 +1058,12 @@ mod tests {
     #[test]
     fn snapshot_navigation_never_wraps_and_hit_test_is_bounded() {
         let snap = sample_snapshot();
-        assert_eq!(snap.sibling_action(10, 1), Some(11));
-        assert_eq!(snap.sibling_action(12, 1), None);
-        assert_eq!(snap.sibling_action(10, -1), None);
-        assert_eq!(snap.sibling_action(999, 1), None);
-        assert_eq!(snap.sibling_action(11, isize::MIN), None);
-        assert_eq!(snap.sibling_action(11, isize::MAX), None);
+        assert_eq!(snap.sibling_control(10, 1), Some(11));
+        assert_eq!(snap.sibling_control(12, 1), None);
+        assert_eq!(snap.sibling_control(10, -1), None);
+        assert_eq!(snap.sibling_control(999, 1), None);
+        assert_eq!(snap.sibling_control(11, isize::MIN), None);
+        assert_eq!(snap.sibling_control(11, isize::MAX), None);
         assert_eq!(snap.hit_test(100., 20.), Some(10));
         assert_eq!(snap.hit_test(139.9, 49.9), Some(10));
         assert_eq!(snap.hit_test(145., 30.), None); // 10px gap between buttons
@@ -1356,8 +1373,75 @@ mod tests {
             assert_eq!(simple_release(simple_ptr(root)), 0);
 
             assert!(is_root_focus_target(ROOT_FOCUS_SENTINEL as usize));
-            assert_eq!(focus_target_action(ROOT_FOCUS_SENTINEL as usize), None);
-            assert_eq!(focus_target_action(12), Action::from_index(12));
+            assert_eq!(focus_target_control(ROOT_FOCUS_SENTINEL as usize), None);
+            assert_eq!(
+                focus_target_control(12),
+                Action::from_index(12).map(ControlId::Action)
+            );
+            assert_eq!(
+                focus_target_control(Action::COUNT),
+                Some(ControlId::ErrorRetry)
+            );
+            assert_eq!(
+                focus_target_control(Action::COUNT + 1),
+                Some(ControlId::ErrorNext)
+            );
+            assert_eq!(focus_target_control(Action::COUNT + 2), None);
         }
+    }
+
+    #[test]
+    fn control_keys_cover_all_focus_slots_uniquely() {
+        let mut seen = std::collections::BTreeSet::new();
+        for action in Action::ALL {
+            assert!(seen.insert(control_key(ControlId::Action(action))));
+        }
+        assert!(seen.insert(control_key(ControlId::ErrorRetry)));
+        assert!(seen.insert(control_key(ControlId::ErrorNext)));
+        assert_eq!(seen.len(), Action::COUNT + 2);
+    }
+
+    #[test]
+    fn bounded_bidirectional_traversal_visits_each_snapshot_node_once() {
+        let mut snap = sample_snapshot();
+        snap.nodes.push(button_fallback(
+            ControlId::ErrorRetry.index() as u32,
+            "ErrorRetry",
+            300.,
+        ));
+        snap.nodes.push(button_fallback(
+            ControlId::ErrorNext.index() as u32,
+            "ErrorNext",
+            360.,
+        ));
+        let ids: Vec<u32> = snap.nodes.iter().map(|n| n.control_index).collect();
+        let unique: std::collections::BTreeSet<u32> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "control indices must be unique");
+        let limit = ids.len() + 1;
+
+        let mut forward = Vec::new();
+        let mut cursor = ids.first().copied();
+        for _ in 0..limit {
+            let Some(id) = cursor else { break };
+            forward.push(id);
+            cursor = snap.sibling_control(id, 1);
+        }
+        assert_eq!(forward, ids);
+        assert!(cursor.is_none());
+        assert_eq!(snap.sibling_control(ids[0], -1), None);
+        assert_eq!(snap.sibling_control(*ids.last().unwrap(), 1), None);
+
+        let mut backward = Vec::new();
+        let mut cursor = ids.last().copied();
+        for _ in 0..limit {
+            let Some(id) = cursor else { break };
+            backward.push(id);
+            cursor = snap.sibling_control(id, -1);
+        }
+        backward.reverse();
+        assert_eq!(backward, ids);
+        assert!(cursor.is_none());
+        assert_eq!(UiaSnapshot::default().sibling_control(7, 1), None);
+        assert_eq!(UiaSnapshot::default().sibling_control(7, -1), None);
     }
 }

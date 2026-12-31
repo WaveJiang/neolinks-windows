@@ -156,6 +156,7 @@ pub fn file_buttons(panel: Rect) -> [Button; 3] {
     let mut x = panel.left + 10. + width / 2.;
     [Action::CopyName, Action::CopyPath, Action::RevealFile].map(|action| {
         let button = Button {
+            id: action.into(),
             action,
             x,
             y: panel.top + PAD_TOP + HEADER_HEIGHT + 4. + ACTION_HEIGHT / 2.,

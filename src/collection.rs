@@ -42,10 +42,19 @@ pub struct Order {
     pub descending: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// A single file followed by its folder, or one whole folder. Directory
+    /// changes refresh and extend this list naturally.
+    Folder,
+    /// Explicit multi-file selection. Refresh may only prune missing members.
+    Selection,
+}
+
 pub enum Change {
-    Open(Vec<PathBuf>, Option<Order>),
+    Open(Vec<PathBuf>, Option<Order>, Scope),
     Reorder(Vec<PathBuf>, Order),
-    Refresh(Vec<PathBuf>, Order),
+    Refresh(Vec<PathBuf>, Option<Order>, Scope),
     Empty,
 }
 
@@ -57,6 +66,7 @@ enum Job {
         keep: Option<PathBuf>,
         order: Order,
     },
+    RefreshSelection(Vec<PathBuf>),
 }
 
 pub struct Library {
@@ -112,7 +122,12 @@ impl Library {
                     }
                     Job::Refresh { dir, keep, order } => {
                         if let Some(files) = refreshed(&dir, keep.as_deref(), order, current) {
-                            send(Change::Refresh(files, order));
+                            send(Change::Refresh(files, Some(order), Scope::Folder));
+                        }
+                    }
+                    Job::RefreshSelection(paths) => {
+                        if let Some(files) = selection_refreshed(paths, current) {
+                            send(Change::Refresh(files, None, Scope::Selection));
                         }
                     }
                 }
@@ -151,6 +166,11 @@ impl Library {
     pub fn refresh(&self, dir: PathBuf, keep: Option<PathBuf>, order: Order) {
         self.submit(Job::Refresh { dir, keep, order });
     }
+    /// Validate an explicit selection in order. Never scans the folder, so
+    /// unselected siblings can neither enter nor replace the selection.
+    pub fn refresh_selection(&self, paths: Vec<PathBuf>) {
+        self.submit(Job::RefreshSelection(paths));
+    }
     pub fn take(&self) -> Option<Change> {
         let (id, change) = self.results.try_recv().ok()?;
         (self.latest.load(Ordering::Acquire) == id).then_some(change)
@@ -170,7 +190,11 @@ fn collect(
     if let [path] = paths.as_slice() {
         if !path.is_dir() {
             // Start decoding immediately, even for files with unusual extensions.
-            send(Change::Open(vec![path.clone()], Some(natural)));
+            send(Change::Open(
+                vec![path.clone()],
+                Some(natural),
+                Scope::Folder,
+            ));
             let Some(dir) = path.parent() else { return };
             let Some(mut files) = folder(dir, &current) else {
                 return;
@@ -213,7 +237,12 @@ fn collect(
     if result.is_empty() {
         send(Change::Empty);
     } else {
-        send(Change::Open(result, (!explicit).then_some(natural)));
+        let scope = if explicit {
+            Scope::Selection
+        } else {
+            Scope::Folder
+        };
+        send(Change::Open(result, (!explicit).then_some(natural), scope));
     }
 }
 
@@ -247,6 +276,19 @@ fn refreshed(
         }
     }
     sorted(files, order, current)
+}
+
+fn selection_refreshed(paths: Vec<PathBuf>, current: impl Fn() -> bool) -> Option<Vec<PathBuf>> {
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !current() {
+            return None;
+        }
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    Some(files)
 }
 
 fn sorted(paths: Vec<PathBuf>, order: Order, current: impl Fn() -> bool) -> Option<Vec<PathBuf>> {
@@ -287,6 +329,20 @@ fn sorted(paths: Vec<PathBuf>, order: Order, current: impl Fn() -> bool) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect_changes(input: Vec<PathBuf>, natural: Order) -> Vec<Change> {
+        let mut result = Vec::new();
+        collect(input, natural, || true, |change| result.push(change));
+        result
+    }
+
+    fn values(change: Change) -> Vec<PathBuf> {
+        match change {
+            Change::Open(v, _, _) | Change::Reorder(v, _) | Change::Refresh(v, _, _) => v,
+            Change::Empty => Vec::new(),
+        }
+    }
+
     #[test]
     fn opens_scoped_selections_and_only_the_top_folder_layer() {
         let dir = std::env::temp_dir().join(format!("neolinks-collection-{}", std::process::id()));
@@ -299,20 +355,11 @@ mod tests {
         for (n, p) in [&a, &b, &c, &text].into_iter().enumerate() {
             fs::write(p, vec![0; n + 1]).unwrap();
         }
-        let open = |input| {
-            let mut result = Vec::new();
-            collect(
-                input,
-                Order::default(),
-                || true,
-                |change| match change {
-                    Change::Open(v, _) | Change::Reorder(v, _) | Change::Refresh(v, _) => {
-                        result.push(v)
-                    }
-                    Change::Empty => result.push(Vec::new()),
-                },
-            );
-            result
+        let open = |input| -> Vec<Vec<PathBuf>> {
+            collect_changes(input, Order::default())
+                .into_iter()
+                .map(values)
+                .collect()
         };
         assert_eq!(
             open(vec![b.clone()]),
@@ -346,5 +393,90 @@ mod tests {
         assert_eq!(open(vec![sub.clone()]), [Vec::<PathBuf>::new()]);
         fs::remove_dir(sub).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_selection_prunes_missing_members_without_scanning_siblings() {
+        let dir = std::env::temp_dir().join(format!(
+            "neolinks-collection-selection-{}",
+            std::process::id()
+        ));
+        let sub = dir.join("other");
+        fs::create_dir_all(&sub).unwrap();
+        let a = dir.join("A.jpg");
+        let b = dir.join("B.jpg");
+        let c = sub.join("C.jpg");
+        let d = dir.join("D.jpg");
+        for p in [&a, &b, &c] {
+            fs::write(p, [1]).unwrap();
+        }
+
+        let changes = collect_changes(vec![c.clone(), a.clone()], Order::default());
+        assert_eq!(changes.len(), 1);
+        match &changes[0] {
+            Change::Open(files, order, scope) => {
+                assert_eq!(files, &vec![c.clone(), a.clone()]);
+                assert_eq!(*order, None);
+                assert_eq!(*scope, Scope::Selection);
+            }
+            _ => panic!("expected explicit Open"),
+        }
+
+        // Adding an unrelated D and a same-folder sibling B never enters the range.
+        fs::write(&b, [2]).unwrap();
+        fs::write(&d, [3]).unwrap();
+        assert_eq!(
+            selection_refreshed(vec![c.clone(), a.clone()], || true).unwrap(),
+            vec![c.clone(), a.clone()]
+        );
+        // A disappeared member is removed while members in other folders stay.
+        fs::remove_file(&c).unwrap();
+        assert_eq!(
+            selection_refreshed(vec![c.clone(), a.clone()], || true).unwrap(),
+            vec![a.clone()]
+        );
+        // Removing the last selected file yields an empty range, not D/B.
+        fs::remove_file(&a).unwrap();
+        assert_eq!(
+            selection_refreshed(vec![c.clone(), a.clone()], || true).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        // The ordinary whole-folder path still sees newly added files.
+        fs::write(&a, [1]).unwrap();
+        assert_eq!(
+            refreshed(&dir, None, Order::default(), || true).unwrap(),
+            vec![a, b, d]
+        );
+        // A superseded refresh must not publish a stale selection.
+        assert!(selection_refreshed(vec![dir.join("D.jpg")], || false).is_none());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn single_file_and_whole_folder_are_folder_scope() {
+        let dir =
+            std::env::temp_dir().join(format!("neolinks-collection-folder-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("A.jpg");
+        let b = dir.join("B.jpg");
+        fs::write(&a, [1]).unwrap();
+        fs::write(&b, [2]).unwrap();
+
+        let single = collect_changes(vec![a.clone()], Order::default());
+        assert!(matches!(
+            single.last(),
+            Some(Change::Reorder(files, _)) if files == &vec![a.clone(), b.clone()]
+        ));
+        let folder = collect_changes(vec![dir.clone()], Order::default());
+        match &folder[0] {
+            Change::Open(files, order, scope) => {
+                assert_eq!(files, &vec![a.clone(), b.clone()]);
+                assert!(order.is_some());
+                assert_eq!(*scope, Scope::Folder);
+            }
+            _ => panic!("expected folder Open"),
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

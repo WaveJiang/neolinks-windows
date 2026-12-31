@@ -1,5 +1,28 @@
 use super::*;
 
+/// Leaving fullscreen on a decode error is only a manual-browsing convenience.
+/// During a slideshow a bad frame is skipped on the timer; the window must stay
+/// fullscreen so the following good frame is not reduced to a windowed one.
+fn decode_error_exits_fullscreen(saved: bool, slideshow: bool) -> bool {
+    saved && !slideshow
+}
+
+/// Escape priority: an active slideshow stops first, keeping fullscreen; the
+/// next Escape then exits fullscreen. Info, Live and keyboard focus follow.
+fn escape_action(m: &Model) -> Option<Action> {
+    if m.slideshow {
+        Some(Action::Slideshow)
+    } else if m.info.is_open() {
+        Some(Action::Info)
+    } else if m.live.active() {
+        Some(Action::Live)
+    } else if m.saved.is_some() {
+        Some(Action::Full)
+    } else {
+        None
+    }
+}
+
 impl App {
     pub(crate) unsafe fn sort_files(&mut self, order: collection::Order) {
         if self.m.files.len() < 2 || self.m.requested_order.or(self.m.order) == Some(order) {
@@ -12,14 +35,14 @@ impl App {
         SetTimer(Some(self.hwnd), SORT_SLOW, 1200, None);
     }
     pub(crate) unsafe fn apply_collection(&mut self, change: collection::Change) {
+        let sorted_request = self.m.requested_order.is_some();
         let _ = KillTimer(Some(self.hwnd), SORT_SLOW);
         self.m.requested_order = None;
         self.m.sort_slow = false;
         match change {
-            collection::Change::Open(files, order) => {
+            collection::Change::Open(files, order, scope) => {
                 if files.len() < 2 && self.m.slideshow {
-                    self.m.slideshow = false;
-                    let _ = KillTimer(Some(self.hwnd), SLIDESHOW);
+                    self.stop_slideshow();
                 }
                 let from_history = self
                     .m
@@ -33,6 +56,7 @@ impl App {
                     settings::save_last_dir(dir);
                 }
                 self.m.film.cancel_press();
+                self.m.selection = (scope == collection::Scope::Selection).then(|| files.clone());
                 self.m.files = files;
                 self.m.index = 0;
                 self.m.order = order;
@@ -45,9 +69,15 @@ impl App {
                     }
                     self.prefetch_neighbors();
                 }
+                // A directory event may have arrived while the slow sort was
+                // running and was intentionally ignored. Revalidate after the
+                // sort so deletions/additions are not left stale.
+                if sorted_request {
+                    self.refresh_current_directory();
+                }
             }
-            collection::Change::Refresh(files, order) => {
-                self.handle_refresh(files, order);
+            collection::Change::Refresh(files, order, scope) => {
+                self.handle_refresh(files, order, scope);
                 return;
             }
             collection::Change::Empty => {
@@ -62,16 +92,36 @@ impl App {
 
     pub(crate) unsafe fn stop_slideshow(&mut self) {
         self.m.slideshow = false;
+        self.m.slideshow_started = None;
+        self.m.slideshow_failures = 0;
         let _ = KillTimer(Some(self.hwnd), SLIDESHOW);
     }
 
-    pub(crate) fn watched_dir(&self) -> Option<PathBuf> {
+    pub(crate) fn watched_dirs(&self) -> Vec<PathBuf> {
+        if let Some(selected) = &self.m.selection {
+            let mut dirs = Vec::new();
+            for path in selected {
+                if let Some(dir) = path.parent() {
+                    if !dirs.iter().any(|known| known == dir) {
+                        dirs.push(dir.to_path_buf());
+                    }
+                }
+            }
+            if dirs.is_empty() {
+                if let Some(dir) = &self.m.watch_dir {
+                    dirs.push(dir.clone());
+                }
+            }
+            return dirs;
+        }
         self.m
             .files
             .get(self.m.index)
             .and_then(|path| path.parent())
             .map(|dir| dir.to_path_buf())
             .or_else(|| self.m.watch_dir.clone())
+            .into_iter()
+            .collect()
     }
 
     pub(crate) fn sync_watch(&mut self) {
@@ -84,11 +134,16 @@ impl App {
         {
             self.m.watch_dir = Some(dir);
         }
-        self.watcher.watch(self.watched_dir());
+        let dirs = self.watched_dirs();
+        self.watcher.watch(&dirs);
     }
 
     pub(crate) unsafe fn refresh_current_directory(&mut self) {
         if self.m.requested_order.is_some() {
+            return;
+        }
+        if let Some(selected) = self.m.selection.clone() {
+            self.library.refresh_selection(selected);
             return;
         }
         let Some(dir) = self
@@ -108,12 +163,23 @@ impl App {
         );
     }
 
-    pub(crate) unsafe fn handle_refresh(&mut self, files: Vec<PathBuf>, order: collection::Order) {
+    pub(crate) unsafe fn handle_refresh(
+        &mut self,
+        files: Vec<PathBuf>,
+        order: Option<collection::Order>,
+        scope: collection::Scope,
+    ) {
         if self.m.requested_order.is_some() {
             return;
         }
-        self.m.order = Some(order);
-        let outcome = self.m.apply_refresh_list(files);
+        if scope == collection::Scope::Folder {
+            self.m.order = order;
+        }
+        let outcome = if scope == collection::Scope::Selection {
+            self.m.apply_selection_refresh(files)
+        } else {
+            self.m.apply_refresh_list(files)
+        };
         if self.m.files.len() < 2 && self.m.slideshow {
             self.stop_slideshow();
         }
@@ -164,6 +230,10 @@ impl App {
             let m = &mut self.m;
             m.generation += 1;
             m.slideshow = false;
+            m.slideshow_started = None;
+            m.slideshow_failures = 0;
+            m.skipped_notice = None;
+            m.focus = None;
             let _ = KillTimer(Some(self.hwnd), SLIDESHOW);
             let _ = KillTimer(Some(self.hwnd), SLOW);
             let _ = KillTimer(Some(self.hwnd), HOLD);
@@ -218,6 +288,9 @@ impl App {
                 self.m.history_forward.retain(|p| *p != path);
                 let old_index = self.m.index;
                 self.m.files.retain(|p| *p != path);
+                if let Some(selected) = &mut self.m.selection {
+                    selected.retain(|p| *p != path);
+                }
                 self.m.film.cancel_press();
                 if self.m.files.is_empty() {
                     self.clear_to_empty(strings::DELETE_DONE[self.m.lang]);
@@ -252,6 +325,13 @@ impl App {
                         *entry = target.clone();
                     }
                 }
+                if let Some(selected) = &mut self.m.selection {
+                    for entry in selected.iter_mut() {
+                        if *entry == old {
+                            *entry = target.clone();
+                        }
+                    }
+                }
                 for stack in [&mut self.m.history_back, &mut self.m.history_forward] {
                     for entry in stack.iter_mut() {
                         if *entry == old {
@@ -282,6 +362,11 @@ impl App {
     }
     pub(crate) unsafe fn load(&mut self, follow: filmstrip::Follow) {
         let m = &mut self.m;
+        if m.error {
+            // Retry/Next from the manual error page must not leave focus on a
+            // control that only exists while the error card is visible.
+            m.focus = None;
+        }
         m.zoom_motion.cancel();
         m.live.clear_clip();
         m.gif.stop(self.hwnd);
@@ -293,6 +378,10 @@ impl App {
         m.live_badge_start = None;
         let path = m.files[m.index].clone();
         m.generation += 1;
+        if m.slideshow {
+            m.slideshow_started = None;
+            m.slideshow_generation = m.generation;
+        }
         m.staged_info = None;
         let _ = KillTimer(Some(self.hwnd), INFO_SLOW);
         m.file_notice = None;
@@ -420,11 +509,22 @@ impl App {
         let _ = KillTimer(Some(self.hwnd), SLIDESHOW);
         m.file_notice = None;
         let _ = KillTimer(Some(self.hwnd), FILE_NOTICE);
+        m.skipped_notice = None;
         if m.slideshow {
             m.slideshow = false;
+            m.slideshow_started = None;
+            m.slideshow_failures = 0;
         } else if m.files.len() > 1 {
             m.slideshow = true;
-            SetTimer(Some(self.hwnd), SLIDESHOW, SLIDESHOW_INTERVAL_MS, None);
+            m.slideshow_started = m.image_ready().then(Instant::now);
+            m.slideshow_generation = m.generation;
+            m.slideshow_failures = 0;
+            let delay = if m.error {
+                SLIDESHOW_FAILURE_DELAY_MS
+            } else {
+                SLIDESHOW_INTERVAL_MS
+            };
+            SetTimer(Some(self.hwnd), SLIDESHOW, delay, None);
             m.file_notice = Some(strings::SLIDESHOW_HINT[m.lang]);
             SetTimer(Some(self.hwnd), FILE_NOTICE, 2200, None);
         }
@@ -498,10 +598,23 @@ impl App {
         m.sync_anim_timer(self.hwnd);
         if let Some(p) = &m.pixels {
             m.view.size = Point(p.w as f32, p.h as f32);
-        } else if m.saved.is_some() {
+        } else if decode_error_exits_fullscreen(m.saved.is_some(), m.slideshow) {
             let _ = PostMessageW(Some(self.hwnd), TOGGLE, WPARAM(0), LPARAM(0));
         }
         m.update_title(self.hwnd);
+        if m.slideshow {
+            if m.error {
+                m.slideshow_started = None;
+                SetTimer(Some(self.hwnd), SLIDESHOW, SLIDESHOW_FAILURE_DELAY_MS, None);
+            } else if m.image_ready() {
+                // Dwell starts only when the full image is actually ready, so
+                // slow decodes and live clips are never mistaken for failures.
+                m.slideshow_started = Some(Instant::now());
+                m.slideshow_generation = m.generation;
+                m.slideshow_failures = 0;
+                SetTimer(Some(self.hwnd), SLIDESHOW, SLIDESHOW_INTERVAL_MS, None);
+            }
+        }
         if m.error {
             m.chrome_mode = ChromeMode::Visible;
             m.chrome_fade = FadeAlpha::default();
@@ -526,6 +639,13 @@ impl App {
                 if let Some((lat, lng)) = self.m.info.map_coordinates() {
                     info::open_map(self.hwnd, lat, lng);
                 }
+            }
+            return;
+        }
+        if action == Retry {
+            if !self.m.files.is_empty() {
+                self.m.skipped_notice = None;
+                self.load(filmstrip::Follow::Ensure);
             }
             return;
         }
@@ -729,8 +849,12 @@ impl App {
                     self.m.show_chrome(self.hwnd);
                 } else {
                     self.m.focus = None;
-                    redraw(self.hwnd);
                 }
+                // Chrome may already be visible, in which case show_chrome
+                // returns early. Paint and accessibility state must still
+                // follow the new focus before the next input or timer.
+                uia::update_snapshot(&self.uia, &self.m, self.hwnd);
+                redraw(self.hwnd);
             }
             return true;
         }
@@ -745,7 +869,25 @@ impl App {
             }
             return true;
         }
-        let action = match VIRTUAL_KEY(key) {
+        let key = VIRTUAL_KEY(key);
+        if key == VK_ESCAPE {
+            if let Some(action) = escape_action(&self.m) {
+                if !repeat {
+                    self.act(action);
+                }
+                return true;
+            }
+            if self.m.focus.is_some() {
+                if !repeat {
+                    self.m.focus = None;
+                    uia::update_snapshot(&self.uia, &self.m, self.hwnd);
+                    redraw(self.hwnd);
+                }
+                return true;
+            }
+            return false;
+        }
+        let action = match key {
             VK_LEFT | VK_PRIOR => Prev,
             VK_RIGHT | VK_NEXT | VK_SPACE => Next,
             VK_ADD | VK_OEM_PLUS | VK_UP => In,
@@ -759,22 +901,19 @@ impl App {
             VK_I => Info,
             VK_DELETE => Delete,
             VK_F2 => Rename,
-            VK_ESCAPE if self.m.slideshow => Slideshow,
-            VK_ESCAPE if self.m.info.is_open() => Info,
             VK_F5 => Slideshow,
             VK_L if self.m.live.clip.is_some() => Live,
             VK_P if self.m.gif.animated => Gif,
             VK_M if self.m.live.clip.is_some() => Mute,
-            VK_ESCAPE if self.m.live.active() => Live,
             VK_F11 => Full,
-            VK_ESCAPE if self.m.saved.is_some() => Full,
-            VK_ESCAPE if self.m.focus.is_some() => {
-                self.m.focus = None;
-                redraw(self.hwnd);
-                return true;
-            }
             VK_O if GetKeyState(VK_CONTROL.0 as i32) < 0 => Open,
-            VK_RETURN if self.m.layout().empty => Open,
+            VK_RETURN if self.m.layout().empty => {
+                if self.m.error {
+                    Retry
+                } else {
+                    Open
+                }
+            }
             _ => return false,
         };
         if !repeat || matches!(action, Prev | Next | In | Out) {
@@ -882,5 +1021,33 @@ impl App {
             hwndTrack: self.hwnd,
             ..Default::default()
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slideshow_decode_error_keeps_fullscreen_while_manual_error_exits() {
+        assert!(!decode_error_exits_fullscreen(true, true));
+        assert!(decode_error_exits_fullscreen(true, false));
+        assert!(!decode_error_exits_fullscreen(false, false));
+        assert!(!decode_error_exits_fullscreen(false, true));
+    }
+
+    #[test]
+    fn first_escape_stops_slideshow_second_exits_fullscreen() {
+        let mut m = Model {
+            saved: Some(WINDOWPLACEMENT::default()),
+            slideshow: true,
+            ..Default::default()
+        };
+        assert_eq!(escape_action(&m), Some(Action::Slideshow));
+        // stop_slideshow clears only the slideshow flag, leaving saved set.
+        m.slideshow = false;
+        assert_eq!(escape_action(&m), Some(Action::Full));
+        m.saved = None;
+        assert_eq!(escape_action(&m), None);
     }
 }

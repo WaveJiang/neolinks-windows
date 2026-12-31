@@ -416,7 +416,7 @@ pub fn window_title(file: &str, dims: Option<(u32, u32)>, index: usize, total: u
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Live,
     Gif,
@@ -447,15 +447,16 @@ pub enum Action {
     Rename,
     CloseInfo,
     OpenMap,
+    Retry,
 }
 use Action::*;
 
 impl Action {
-    pub const COUNT: usize = OpenMap as usize + 1;
+    pub const COUNT: usize = Retry as usize + 1;
     pub const ALL: [Action; Self::COUNT] = [
         Live, Gif, Mute, Open, Film, Prev, Next, Out, Actual, In, Fit, Rotate, Full, Theme, Info,
         More, CopyImage, CopyName, CopyPath, RevealFile, OpenFolder, Sort, Back, Forward,
-        Slideshow, Delete, Rename, CloseInfo, OpenMap,
+        Slideshow, Delete, Rename, CloseInfo, OpenMap, Retry,
     ];
     pub fn index(self) -> usize {
         self as usize
@@ -496,6 +497,7 @@ impl Action {
             Rename => (RENAME_PHOTO, "F2"),
             CloseInfo => (CLOSE_INFO, ""),
             OpenMap => (OPEN_IN_MAP, ""),
+            Retry => (RETRY_ACTION, ""),
         };
         (name[lang], key)
     }
@@ -509,8 +511,47 @@ impl Action {
     }
 }
 
+/// Stable identity of a focusable control. Most controls are unique by action,
+/// while the error page owns its own Retry/Next slots so they can never alias a
+/// toolbar action in keyboard focus or UI Automation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlId {
+    Action(Action),
+    ErrorRetry,
+    ErrorNext,
+}
+
+impl From<Action> for ControlId {
+    fn from(action: Action) -> Self {
+        Self::Action(action)
+    }
+}
+
+impl ControlId {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Action(action) => action.index(),
+            Self::ErrorRetry => Action::COUNT,
+            Self::ErrorNext => Action::COUNT + 1,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Option<Self> {
+        if let Some(action) = Action::from_index(index) {
+            Some(Self::Action(action))
+        } else {
+            match index.checked_sub(Action::COUNT)? {
+                0 => Some(Self::ErrorRetry),
+                1 => Some(Self::ErrorNext),
+                _ => None,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Button {
+    pub id: ControlId,
     pub action: Action,
     pub x: f32,
     pub y: f32,
@@ -602,6 +643,7 @@ impl Layout {
     }
     pub fn start(self) -> Button {
         Button {
+            id: ControlId::Action(Open),
             action: Open,
             x: self.content_center().0,
             y: self.content_center().1 + 58.,
@@ -612,14 +654,45 @@ impl Layout {
     pub fn folder(self) -> Button {
         let start = self.start();
         Button {
+            id: ControlId::Action(OpenFolder),
             action: OpenFolder,
             y: start.y + 48.,
             height: 34.,
             ..start
         }
     }
+    /// Primary recovery action on the manual decode-error page. The secondary
+    /// Next button is laid out symmetrically only when the collection has more
+    /// than one member.
+    pub fn retry(self) -> Button {
+        let center = self.content_center();
+        Button {
+            id: ControlId::ErrorRetry,
+            action: Retry,
+            x: if self.multiple {
+                center.0 - 80.
+            } else {
+                center.0
+            },
+            y: center.1 + 58.,
+            width: 144.,
+            height: 44.,
+        }
+    }
+    pub fn error_next(self) -> Button {
+        let retry = self.retry();
+        Button {
+            id: ControlId::ErrorNext,
+            action: Next,
+            x: retry.x + 160.,
+            y: retry.y,
+            width: 144.,
+            height: 44.,
+        }
+    }
     pub fn live(self) -> Button {
         Button {
+            id: ControlId::Action(Live),
             action: Live,
             x: self.left + 14. + 44.,
             y: self.caption_height() + 14. + 16.,
@@ -683,6 +756,7 @@ impl Layout {
                 }
                 let width = width_of(*action);
                 buttons.push(Button {
+                    id: ControlId::Action(*action),
                     action: *action,
                     x: x + width / 2.,
                     y: center_y,
@@ -725,6 +799,7 @@ impl Layout {
             (Next, self.w - EDGE_MARGIN - EDGE_SIZE / 2.)
         };
         Some(Button {
+            id: ControlId::Action(action),
             action,
             x: cx,
             y: cy,
@@ -738,6 +813,7 @@ impl Layout {
     pub fn fullscreen_exit(self, Point(x, y): Point) -> Option<Button> {
         (self.full && !self.empty && x >= self.w - 100. && x <= self.w && (0. ..=96.).contains(&y))
             .then_some(Button {
+                id: ControlId::Action(Full),
                 action: Full,
                 x: self.w - 30.,
                 y: 30.,

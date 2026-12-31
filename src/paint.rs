@@ -379,7 +379,8 @@ fn action_icon(action: Action, full: bool, dark: bool) -> Option<usize> {
         | Action::Delete
         | Action::Rename
         | Action::CloseInfo
-        | Action::OpenMap => None,
+        | Action::OpenMap
+        | Action::Retry => None,
         Action::Back => Some(I_CHEVRON_LEFT),
         Action::Forward => Some(I_CHEVRON_RIGHT),
     }
@@ -1760,12 +1761,57 @@ impl Painter {
         let Point(x, y) = l.content_center();
         let content_width = (l.w - l.left).max(1.);
         let lang = m.lang;
-        let b = l.start();
         if m.error {
             let (title, body) = m.error_text();
-            self.text(title, x, y - 48., content_width, TITLE, p.ink);
-            self.text(body, x, y - 2., content_width, NORMAL, p.muted);
+            let name = m
+                .files
+                .get(m.index)
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.text(&name, x, y - 98., content_width - 24., SMALL, p.muted);
+            self.text(title, x, y - 54., content_width - 24., TITLE, p.ink);
+            self.text(body, x, y - 10., content_width - 24., NORMAL, p.muted);
+            let retry = l.retry();
+            let hovered = m.hover() == Some(Action::Retry) && retry.contains(m.mouse);
+            let bg = if hovered { p.brand_hover } else { p.brand };
+            self.fill(rect(retry.x, retry.y, retry.width, retry.height), 10., bg);
+            self.text_in(
+                RETRY_ACTION[lang],
+                retry.x,
+                retry.y,
+                retry.width - 20.,
+                retry.height,
+                BUTTON,
+                p.on_brand,
+            );
+            if l.multiple {
+                let next = l.error_next();
+                let hovered = m.hover() == Some(Action::Next) && next.contains(m.mouse);
+                self.fill(
+                    rect(next.x, next.y, next.width, next.height),
+                    10.,
+                    if hovered { p.hover } else { p.canvas },
+                );
+                self.stroke_alpha(
+                    rect(next.x, next.y, next.width, next.height),
+                    10.,
+                    p.divider,
+                    1.,
+                    1.2,
+                );
+                self.text_in(
+                    NEXT[lang],
+                    next.x,
+                    next.y,
+                    next.width - 20.,
+                    next.height,
+                    BUTTON,
+                    p.ink,
+                );
+            }
         } else {
+            let b = l.start();
             // A flat horizontal lockup from the existing NeoLinks brand assets.
             let scale = ((content_width - 48.) / 326.).clamp(0.5, 1.);
             let mark = 72. * scale;
@@ -1776,33 +1822,35 @@ impl Painter {
             self.draw_logo(left, center_y - mark / 2., mark);
             self.draw_wordmark(left + mark + gap, center_y - 22. * scale, word, 44. * scale);
             self.text(HINT[lang], x, y + 10., content_width, NORMAL, p.muted);
+            let hovered = m.hover() == Some(Action::Open) && b.contains(m.mouse);
+            let scale = m.press_scale(Action::Open);
+            let (bg, fg) = if hovered {
+                (p.brand_hover, p.on_brand)
+            } else {
+                (p.brand, p.on_brand)
+            };
+            self.fill(rect(b.x, b.y, b.width, b.height), 10., bg);
+            self.icon_scaled(I_FOLDER, b.x - 46., b.y, fg, m.dpi, scale);
+            self.text_in(OPEN[lang], b.x + 16., b.y, 128., b.height, BUTTON, fg);
+            if m.files.is_empty() {
+                let folder = l.folder();
+                let hovered = m.hover() == Some(Action::OpenFolder);
+                self.text_scaled_in(
+                    &Action::OpenFolder.label(lang, false, false),
+                    folder.x,
+                    folder.y,
+                    folder.width,
+                    folder.height,
+                    SMALL,
+                    if hovered { p.ink } else { p.accent },
+                    m.dpi,
+                    m.press_scale(folder.action),
+                );
+            }
         }
-        let hovered = m.hover() == Some(Action::Open) && b.contains(m.mouse);
-        let scale = m.press_scale(Action::Open);
-        let (bg, fg) = if hovered {
-            (p.brand_hover, p.on_brand)
-        } else {
-            (p.brand, p.on_brand)
-        };
-        self.fill(rect(b.x, b.y, b.width, b.height), 10., bg);
-        self.icon_scaled(I_FOLDER, b.x - 46., b.y, fg, m.dpi, scale);
-        self.text_in(OPEN[lang], b.x + 16., b.y, 128., b.height, BUTTON, fg);
-        if m.files.is_empty() {
-            let folder = l.folder();
-            let hovered = m.hover() == Some(Action::OpenFolder);
-            self.text_scaled_in(
-                &Action::OpenFolder.label(lang, false, false),
-                folder.x,
-                folder.y,
-                folder.width,
-                folder.height,
-                SMALL,
-                if hovered { p.ink } else { p.accent },
-                m.dpi,
-                m.press_scale(folder.action),
-            );
-        }
-        if let Some(fb) = m.focused_button() {
+        if let Some(fb) = m.focused_button().filter(|fb| {
+            m.files.is_empty() || matches!(fb.id, ControlId::ErrorRetry | ControlId::ErrorNext)
+        }) {
             self.stroke_alpha(
                 rect(fb.x, fb.y, fb.width + 8., fb.height + 8.),
                 14.,
@@ -1997,14 +2045,15 @@ impl Painter {
             }
         }
         if let Some(fb) = m.focused_button().filter(|fb| {
-            !matches!(
-                fb.action,
-                Action::CloseInfo
-                    | Action::CopyName
-                    | Action::CopyPath
-                    | Action::RevealFile
-                    | Action::OpenMap
-            )
+            !matches!(fb.id, ControlId::ErrorRetry | ControlId::ErrorNext)
+                && !matches!(
+                    fb.action,
+                    Action::CloseInfo
+                        | Action::CopyName
+                        | Action::CopyPath
+                        | Action::RevealFile
+                        | Action::OpenMap
+                )
         }) {
             let radius = if fb.action == Action::Live { 19. } else { 12. };
             self.stroke_alpha(
@@ -2035,7 +2084,10 @@ impl Painter {
         self.text_in(text, x, y, width - 16., 36., SMALL, p.ink);
     }
     unsafe fn overlays(&mut self, m: &Model, l: Layout, p: &Palette) {
-        if let Some(text) = m.file_notice {
+        if let Some(text) = m.skipped_notice.as_deref() {
+            let width = (self.measure_text(text, SMALL) + 36.).clamp(120., 360.);
+            self.toast(m, l, p, text, width);
+        } else if let Some(text) = m.file_notice {
             self.toast(m, l, p, text, 176.);
         } else if let Some(text) = m.updates.notice {
             self.toast(m, l, p, text, 260.);

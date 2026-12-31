@@ -94,12 +94,20 @@ pub(crate) struct Model {
     pub(crate) high_contrast: bool,
     pub(crate) hc_palette: Option<paint::Palette>,
     pub(crate) reduce_motion: bool,
-    pub(crate) focus: Option<Action>,
+    pub(crate) focus: Option<ControlId>,
     pub(crate) files: Vec<PathBuf>,
+    /// Ordered explicit multi-selection. `None` means ordinary folder browsing
+    /// (single file or whole folder); `Some(vec![])` is an explicitly selected
+    /// collection whose members have all disappeared and must not self-refill.
+    pub(crate) selection: Option<Vec<PathBuf>>,
     pub(crate) history_back: Vec<PathBuf>,
     pub(crate) history_forward: Vec<PathBuf>,
     pub(crate) pending_history_open: Option<PathBuf>,
     pub(crate) slideshow: bool,
+    pub(crate) slideshow_started: Option<Instant>,
+    pub(crate) slideshow_generation: u64,
+    pub(crate) slideshow_failures: usize,
+    pub(crate) skipped_notice: Option<String>,
     pub(crate) trackpad: TrackpadGesture,
     pub(crate) order: Option<collection::Order>,
     pub(crate) requested_order: Option<collection::Order>,
@@ -187,6 +195,47 @@ impl Model {
         RefreshOutcome::CurrentMissing
     }
 
+    /// Directory changes may only prune/retain an explicit multi-selection.
+    /// They never pull in unselected siblings or resurrect an emptied range.
+    pub(crate) fn apply_selection_refresh(&mut self, files: Vec<PathBuf>) -> RefreshOutcome {
+        if files == self.files {
+            self.selection = Some(files);
+            return RefreshOutcome::Unchanged;
+        }
+        let previous_index = self.index;
+        let active = self.files.get(self.index).cloned();
+        self.selection = Some(files.clone());
+        if files.is_empty() {
+            self.files.clear();
+            self.index = 0;
+            self.film.cancel_press();
+            return RefreshOutcome::CurrentMissing;
+        }
+        if let Some(active) = active {
+            let found = files.iter().position(|p| *p == active).or_else(|| {
+                files.iter().position(|p| {
+                    p.as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&active.as_os_str().to_string_lossy())
+                })
+            });
+            if let Some(index) = found {
+                self.files = files;
+                self.index = index;
+                self.film.cancel_press();
+                self.follow_film(filmstrip::Follow::Center);
+                if !self.loading {
+                    self.remember_caption();
+                }
+                return RefreshOutcome::Updated;
+            }
+        }
+        self.files = files;
+        self.index = previous_index.min(self.files.len() - 1);
+        self.film.cancel_press();
+        RefreshOutcome::CurrentMissing
+    }
+
     pub(crate) fn reorder(&mut self, files: Vec<PathBuf>, order: collection::Order) -> bool {
         let Some(active) = self.files.get(self.index) else {
             return false;
@@ -194,6 +243,9 @@ impl Model {
         let Some(index) = files.iter().position(|path| path == active) else {
             return false;
         };
+        if self.selection.is_some() {
+            self.selection = Some(files.clone());
+        }
         self.files = files;
         self.index = index;
         self.order = Some(order);
@@ -605,8 +657,11 @@ impl Model {
                 .contains(self.mouse)
                 .then_some(Action::Sort);
         }
-        if self.error && l.start().contains(self.mouse) {
-            return Some(Action::Open);
+        if self.error && l.retry().contains(self.mouse) {
+            return Some(Action::Retry);
+        }
+        if self.error && l.multiple && l.error_next().contains(self.mouse) {
+            return Some(Action::Next);
         }
         if self.live.clip.is_some() && l.live().contains(self.mouse) {
             return Some(Action::Live);
@@ -710,6 +765,7 @@ impl Model {
         }
     }
     /// Ordered keyboard-focusable buttons in logical window coordinates.
+    /// Every returned button has a unique `ControlId` (checked by tests).
     pub(crate) fn focusables(&self) -> Vec<Button> {
         if self.photo.active || self.info.is_resizing() {
             return Vec::new();
@@ -719,11 +775,19 @@ impl Model {
             if self.loading {
                 return Vec::new();
             }
-            let mut items = vec![l.start()];
             if self.files.is_empty() {
-                items.push(l.folder());
-            } else if self.error {
+                return vec![l.start(), l.folder()];
+            }
+            if self.error {
+                let mut items = vec![l.retry()];
+                if l.multiple {
+                    items.push(l.error_next());
+                }
                 for b in l.toolbar().buttons {
+                    if !l.multiple && matches!(b.action, Action::Prev | Action::Next | Action::Film)
+                    {
+                        continue;
+                    }
                     if matches!(
                         b.action,
                         Action::Open | Action::Prev | Action::Next | Action::Film | Action::More
@@ -731,8 +795,9 @@ impl Model {
                         items.push(b);
                     }
                 }
+                return items;
             }
-            return items;
+            return Vec::new();
         }
         let mut items = Vec::new();
         if self.live.clip.is_some() {
@@ -742,6 +807,7 @@ impl Model {
             if let Some(panel) = self.info_panel() {
                 let close = info::close_rect(panel);
                 items.push(Button {
+                    id: Action::CloseInfo.into(),
                     action: Action::CloseInfo,
                     x: close.center().0,
                     y: close.center().1,
@@ -754,6 +820,7 @@ impl Model {
                 if self.info.map_coordinates().is_some() {
                     let map = info::map_rect(panel);
                     items.push(Button {
+                        id: Action::OpenMap.into(),
                         action: Action::OpenMap,
                         x: map.center().0,
                         y: map.center().1,
@@ -781,7 +848,7 @@ impl Model {
     }
     pub(crate) fn focused_button(&self) -> Option<Button> {
         let focus = self.focus?;
-        self.focusables().into_iter().find(|b| b.action == focus)
+        self.focusables().into_iter().find(|b| b.id == focus)
     }
     pub(crate) fn cycle_focus(&mut self, step: isize) -> bool {
         let items = self.focusables();
@@ -792,15 +859,15 @@ impl Model {
         let len = items.len() as isize;
         let current = self
             .focus
-            .and_then(|a| items.iter().position(|b| b.action == a));
+            .and_then(|id| items.iter().position(|b| b.id == id));
         let next = match current {
             Some(pos) => (pos as isize + step).rem_euclid(len) as usize,
             None if step >= 0 => 0,
             None => items.len() - 1,
         };
-        let next_action = items[next].action;
-        let changed = self.focus != Some(next_action) || current.is_none();
-        self.focus = Some(next_action);
+        let next_id = items[next].id;
+        let changed = self.focus != Some(next_id) || current.is_none();
+        self.focus = Some(next_id);
         changed
     }
     pub(crate) unsafe fn show_chrome(&mut self, hwnd: HWND) {

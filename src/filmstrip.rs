@@ -91,6 +91,7 @@ pub struct StripLayout {
 impl StripLayout {
     pub fn sort_button(&self) -> Button {
         Button {
+            id: Action::Sort.into(),
             action: Action::Sort,
             x: self.strip.right() - PADDING - 16.,
             y: self.strip.top + STRIP_HEIGHT / 2.,

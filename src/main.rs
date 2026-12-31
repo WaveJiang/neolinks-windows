@@ -376,7 +376,13 @@ impl App {
         let m = &mut self.m;
         match msg {
             uia::UIA_INVOKE => {
-                if let Some(action) = Action::from_index(wp.0) {
+                let action = uia::focus_target_control(wp.0).and_then(|id| {
+                    m.focusables()
+                        .into_iter()
+                        .find(|b| b.id == id)
+                        .map(|b| b.action)
+                });
+                if let Some(action) = action {
                     self.act(action);
                 }
                 return Some(LRESULT(0));
@@ -385,12 +391,13 @@ impl App {
                 if uia::is_root_focus_target(wp.0) {
                     uia::focus_window(hwnd);
                     m.focus = None;
-                } else if let Some(action) = uia::focus_target_action(wp.0) {
-                    if m.focusables().iter().any(|b| b.action == action) {
-                        m.focus = Some(action);
+                } else if let Some(id) = uia::focus_target_control(wp.0) {
+                    if m.focusables().iter().any(|b| b.id == id) {
+                        m.focus = Some(id);
                         m.show_chrome(hwnd);
                     }
                 }
+                uia::update_snapshot(&self.uia, m, hwnd);
                 redraw(hwnd);
                 return Some(LRESULT(0));
             }
@@ -1524,6 +1531,38 @@ mod tests {
     }
 
     #[test]
+    fn focus_cycle_snapshot_tracks_error_controls_immediately() {
+        let mut m = Model {
+            dpi: 1.,
+            window: Point(1000., 760.),
+            files: vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")],
+            error: true,
+            ..Default::default()
+        };
+        assert!(m.cycle_focus(1));
+        assert_eq!(m.focus, Some(ControlId::ErrorRetry));
+        let shared = uia::shared();
+        uia::update_snapshot(&shared, &m, HWND::default());
+        let snapshot = shared.lock().unwrap_or_else(|err| err.into_inner());
+        let focused = snapshot
+            .focused
+            .and_then(|index| snapshot.nodes.iter().find(|n| n.control_index == index))
+            .expect("focused node exists immediately after cycle_focus");
+        assert_eq!(focused.automation_id, "NeoLinks.Button.ErrorRetry");
+        drop(snapshot);
+
+        assert!(m.cycle_focus(1));
+        assert_eq!(m.focus, Some(ControlId::ErrorNext));
+        uia::update_snapshot(&shared, &m, HWND::default());
+        let snapshot = shared.lock().unwrap_or_else(|err| err.into_inner());
+        let focused = snapshot
+            .focused
+            .and_then(|index| snapshot.nodes.iter().find(|n| n.control_index == index))
+            .expect("next focused node exists immediately after cycle_focus");
+        assert_eq!(focused.automation_id, "NeoLinks.Button.ErrorNext");
+    }
+
+    #[test]
     fn keyboard_focus_cycles_welcome_toolbar_and_sidebar_targets() {
         let mut m = Model {
             dpi: 1.,
@@ -1532,14 +1571,22 @@ mod tests {
         };
         assert_eq!(m.focus, None);
         assert!(m.cycle_focus(1));
-        assert_eq!(m.focus, Some(Action::Open));
+        assert_eq!(m.focus, Some(ControlId::Action(Action::Open)));
         assert_eq!(m.focused_button().map(|b| b.action), Some(Action::Open));
         m.cycle_focus(1);
-        assert_eq!(m.focus, Some(Action::OpenFolder));
+        assert_eq!(m.focus, Some(ControlId::Action(Action::OpenFolder)));
         m.cycle_focus(1);
-        assert_eq!(m.focus, Some(Action::Open), "forward wraps");
+        assert_eq!(
+            m.focus,
+            Some(ControlId::Action(Action::Open)),
+            "forward wraps"
+        );
         m.cycle_focus(-1);
-        assert_eq!(m.focus, Some(Action::OpenFolder), "backward wraps");
+        assert_eq!(
+            m.focus,
+            Some(ControlId::Action(Action::OpenFolder)),
+            "backward wraps"
+        );
 
         m.loading = true;
         assert!(m.focusables().is_empty());
@@ -1565,12 +1612,46 @@ mod tests {
 
         m.error = true;
         let errored: Vec<Action> = m.focusables().into_iter().map(|b| b.action).collect();
-        assert_eq!(errored.first(), Some(&Action::Open));
+        assert_eq!(errored.first(), Some(&Action::Retry));
+        assert!(
+            errored.contains(&Action::Open),
+            "original Open entry stays reachable"
+        );
         assert!(!errored.contains(&Action::Theme) && !errored.contains(&Action::Info));
+        assert!(!errored.contains(&Action::Prev));
+        assert!(!errored.contains(&Action::Next));
+        assert!(!errored.contains(&Action::Film));
+        assert!(!m.focusables().iter().any(|b| b.id == ControlId::ErrorNext));
+
+        // Multi-image error: dedicated Retry + Next slots coexist with the
+        // toolbar. Every control id is unique, and one forward cycle visits all
+        // controls exactly once without a self-loop.
+        m.files = vec!["a.jpg".into(), "b.jpg".into()];
+        m.error = true;
+        m.focus = None;
+        let controls = m.focusables();
+        let ids: Vec<ControlId> = controls.iter().map(|b| b.id).collect();
+        for (i, id) in ids.iter().enumerate() {
+            assert!(
+                ids.iter().skip(i + 1).all(|other| other != id),
+                "duplicate focus target {id:?}"
+            );
+        }
+        assert!(ids.contains(&ControlId::ErrorRetry));
+        assert!(ids.contains(&ControlId::ErrorNext));
+        assert!(ids.contains(&ControlId::Action(Action::Next)));
+        let mut visited = Vec::new();
+        for _ in 0..ids.len() {
+            assert!(m.cycle_focus(1));
+            visited.push(m.focus.unwrap());
+        }
+        assert_eq!(visited, ids);
+        m.cycle_focus(1);
+        assert_eq!(m.focus, Some(ids[0]), "keyboard focus wraps once");
 
         // Sidebar focus items appear only while the sidebar is open and GPS is valid.
         m.error = false;
-        m.focus = Some(Action::CloseInfo);
+        m.focus = Some(ControlId::Action(Action::CloseInfo));
         assert!(
             m.focused_button().is_none(),
             "hidden sidebar focus never activates"
@@ -1635,7 +1716,7 @@ mod tests {
         assert_eq!(pal.on_brand, colors.highlight_text);
 
         let mut m = Model {
-            focus: Some(Action::Open),
+            focus: Some(ControlId::Action(Action::Open)),
             ..Default::default()
         };
         m.chrome_fade.value = 0.2;
@@ -1696,6 +1777,79 @@ mod tests {
         );
         assert_eq!(m.index, 0);
         assert_eq!(m.files, vec![PathBuf::from("fresh.jpg")]);
+    }
+
+    #[test]
+    fn explicit_selection_refresh_prunes_only_and_never_refills_from_siblings() {
+        let a = PathBuf::from("A.jpg");
+        let c = PathBuf::from("C.jpg");
+        let d = PathBuf::from("D.jpg");
+        let mut m = Model {
+            files: vec![a.clone(), c.clone()],
+            selection: Some(vec![a.clone(), c.clone()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            m.apply_selection_refresh(vec![a.clone(), c.clone()]),
+            RefreshOutcome::Unchanged
+        );
+        assert_eq!(m.files, vec![a.clone(), c.clone()]);
+
+        // C disappears: only the selected remainder is kept.
+        assert_eq!(
+            m.apply_selection_refresh(vec![a.clone()]),
+            RefreshOutcome::Updated
+        );
+        assert_eq!(m.files, vec![a.clone()]);
+        assert_eq!(m.selection, Some(vec![a.clone()]));
+
+        // Deleting the last member yields an anchored empty selection. A later
+        // directory event with unrelated images cannot populate it.
+        assert_eq!(
+            m.apply_selection_refresh(Vec::new()),
+            RefreshOutcome::CurrentMissing
+        );
+        assert!(m.files.is_empty());
+        assert_eq!(m.selection, Some(Vec::new()));
+        assert_eq!(
+            m.apply_selection_refresh(Vec::new()),
+            RefreshOutcome::Unchanged
+        );
+        assert!(m.files.is_empty());
+
+        // If the active selected item disappears, the remaining selected list
+        // supplies the display fallback rather than the whole folder.
+        let mut active_gone = Model {
+            files: vec![a.clone(), c.clone(), d.clone()],
+            selection: Some(vec![a.clone(), c, d.clone()]),
+            index: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            active_gone.apply_selection_refresh(vec![a.clone(), d.clone()]),
+            RefreshOutcome::CurrentMissing
+        );
+        assert_eq!(active_gone.files, vec![a.clone(), d.clone()]);
+        assert_eq!(active_gone.index, 1);
+        assert_eq!(active_gone.selection, Some(vec![a, d]));
+
+        // Active sort reorders only the selected range and keeps its scope.
+        let mut sorted = Model {
+            files: vec!["A.jpg".into(), "C.jpg".into()],
+            selection: Some(vec!["A.jpg".into(), "C.jpg".into()]),
+            ..Default::default()
+        };
+        let order = collection::Order::default();
+        assert!(sorted.reorder(vec!["C.jpg".into(), "A.jpg".into()], order));
+        assert_eq!(
+            sorted.files,
+            vec![PathBuf::from("C.jpg"), PathBuf::from("A.jpg")]
+        );
+        assert_eq!(
+            sorted.selection,
+            Some(vec![PathBuf::from("C.jpg"), PathBuf::from("A.jpg")])
+        );
+        assert_eq!(sorted.order, Some(order));
     }
 
     #[test]

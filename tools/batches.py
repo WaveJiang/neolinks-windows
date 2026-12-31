@@ -149,4 +149,7 @@ WINDOWS_BATCHES = [
     ('已存在同名文件，请换一个名称', 'rename_err_conflict', 'A file with that name already exists'),
     ('当前图片已在外部移动或删除，已切换到相邻图片', 'current_file_gone', 'Current image was moved or deleted; showing a neighbor'),
     ('当前目录已没有可浏览的图片', 'directory_empty', 'No viewable images left in this folder'),
+    ('重试', 'retry_action', 'Retry'),
+    ('已跳过', 'slideshow_skipped', 'Skipped'),
+    ('没有可放映的图片，已停止放映', 'slideshow_all_failed', 'No displayable images; slideshow stopped'),
 ]

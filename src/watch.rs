@@ -10,7 +10,10 @@ use std::{
 use windows::{
     core::{HRESULT, HSTRING, PCWSTR},
     Win32::{
-        Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM},
+        Foundation::{
+            CloseHandle, ERROR_IO_PENDING, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            WPARAM,
+        },
         Storage::FileSystem::{
             CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
             FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_CREATION,
@@ -30,6 +33,8 @@ use windows::{
 pub const CHANGED: u32 = WM_APP + 23;
 
 const DEBOUNCE: Duration = Duration::from_millis(320);
+/// WAIT_OBJECT_0 reserves wake/stop slots, leaving 62 event handles.
+const MAX_WATCH_DIRS: usize = 62;
 const FILTER: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE(
     FILE_NOTIFY_CHANGE_FILE_NAME.0
         | FILE_NOTIFY_CHANGE_SIZE.0
@@ -128,6 +133,40 @@ impl Session {
     }
 }
 
+/// Owns the active watch sessions. Each `Session` is boxed so removing an
+/// earlier entry never moves the `OVERLAPPED` and buffer into another address
+/// while `ReadDirectoryChangesW` still references them.
+#[derive(Default)]
+struct SessionSet {
+    watched: Vec<PathBuf>,
+    // Box is required: each Session's OVERLAPPED/buffer address must stay put
+    // while the Vec shifts entries; Vec<Session> would move in-flight I/O.
+    #[allow(clippy::vec_box)]
+    sessions: Vec<Box<Session>>,
+}
+
+impl SessionSet {
+    fn clear(&mut self) {
+        // Each Session Drop cancels and waits for its pending I/O before
+        // closing handles, so replacement cannot race the worker.
+        self.sessions.clear();
+    }
+
+    fn switch(&mut self, desired: Vec<PathBuf>) {
+        self.clear();
+        self.watched = desired;
+        for dir in self.watched.iter().take(MAX_WATCH_DIRS) {
+            if let Ok(session) = Session::open(dir) {
+                self.sessions.push(Box::new(session));
+            }
+        }
+    }
+
+    fn rearm(&mut self) {
+        self.sessions.retain_mut(|session| session.issue());
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if self.pending {
@@ -171,7 +210,7 @@ impl Debouncer {
 }
 
 pub struct DirectoryWatcher {
-    requested: Arc<Mutex<Option<PathBuf>>>,
+    requested: Arc<Mutex<Vec<PathBuf>>>,
     wake: usize,
     stop: usize,
     join: Option<thread::JoinHandle<()>>,
@@ -183,13 +222,13 @@ impl DirectoryWatcher {
         let stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) };
         let (Ok(wake_h), Ok(stop_h)) = (wake, stop) else {
             return Self {
-                requested: Arc::new(Mutex::new(None)),
+                requested: Arc::new(Mutex::new(Vec::new())),
                 wake: 0,
                 stop: 0,
                 join: None,
             };
         };
-        let requested = Arc::new(Mutex::new(None));
+        let requested = Arc::new(Mutex::new(Vec::new()));
         let shared = requested.clone();
         let wake = wake_h.0 as usize;
         let stop = stop_h.0 as usize;
@@ -207,12 +246,13 @@ impl DirectoryWatcher {
         }
     }
 
-    pub fn watch(&self, dir: Option<PathBuf>) {
+    pub fn watch(&self, dirs: &[PathBuf]) {
+        let next = dirs.to_vec();
         if let Ok(mut current) = self.requested.lock() {
-            if *current == dir {
+            if *current == next {
                 return;
             }
-            *current = dir;
+            *current = next;
         }
         self.signal_wake();
     }
@@ -249,63 +289,116 @@ impl Drop for DirectoryWatcher {
 
 unsafe fn run_worker(
     hwnd_raw: usize,
-    requested: Arc<Mutex<Option<PathBuf>>>,
+    requested: Arc<Mutex<Vec<PathBuf>>>,
     wake: usize,
     stop: usize,
 ) {
     let hwnd = HWND(hwnd_raw as *mut _);
     let wake_handle = HANDLE(wake as *mut _);
     let stop_handle = HANDLE(stop as *mut _);
-    let mut watched: Option<PathBuf> = None;
-    let mut session: Option<Session> = None;
+    let mut sessions = SessionSet::default();
     let mut debounce = Debouncer::default();
     loop {
         if WaitForSingleObject(stop_handle, 0).0 == WAIT_OBJECT_0.0 {
             break;
         }
-        let desired = requested.lock().ok().and_then(|guard| guard.clone());
-        if desired != watched || (desired.is_some() && session.is_none()) {
-            session = None;
-            watched = desired.clone();
+        let desired = requested
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        if desired != sessions.watched {
+            sessions.switch(desired);
             debounce.reset();
-            if let Some(dir) = &desired {
-                session = Session::open(dir).ok();
-            }
             let _ = ResetEvent(wake_handle);
         }
-        let Some(sess) = session.as_mut() else {
+        if sessions.sessions.is_empty() {
             let _ = WaitForSingleObject(wake_handle, 1000);
             let _ = ResetEvent(wake_handle);
             continue;
-        };
+        }
         let now = Instant::now();
         if debounce.expired(now, DEBOUNCE) {
             debounce.reset();
             let _ = PostMessageW(Some(hwnd), CHANGED, WPARAM(0), LPARAM(0));
         }
-        if !sess.issue() {
-            session = None;
-            let _ = WaitForSingleObject(wake_handle, 1000);
-            let _ = ResetEvent(wake_handle);
+        // Re-arm every directory whose previous overlapped read completed.
+        sessions.rearm();
+        if sessions.sessions.is_empty() {
             continue;
         }
         let timeout = debounce.remaining_ms(now, DEBOUNCE);
-        let handles = [sess.io_event.0, wake_handle, stop_handle];
+        let mut handles = Vec::with_capacity(2 + sessions.sessions.len());
+        handles.push(wake_handle);
+        handles.push(stop_handle);
+        for session in &sessions.sessions {
+            handles.push(session.io_event.0);
+        }
         let status = WaitForMultipleObjects(&handles, false, timeout).0;
         if status == WAIT_OBJECT_0.0 {
-            sess.drain();
-            debounce.touch(Instant::now());
-        } else if status == WAIT_OBJECT_0.0 + 1 {
             let _ = ResetEvent(wake_handle);
-        } else if status == WAIT_OBJECT_0.0 + 2 {
+        } else if status == WAIT_OBJECT_0.0 + 1 {
             break;
+        } else if status >= WAIT_OBJECT_0.0 + 2 && status < WAIT_OBJECT_0.0 + handles.len() as u32 {
+            let index = (status - WAIT_OBJECT_0.0 - 2) as usize;
+            if let Some(session) = sessions.sessions.get_mut(index) {
+                session.drain();
+            }
+            debounce.touch(Instant::now());
+        } else if status != WAIT_TIMEOUT.0 {
+            // Let a failed wait breathe instead of spinning on a stale handle.
+            let _ = WaitForSingleObject(stop_handle, 50);
         }
     }
+    // Sessions are dropped here explicitly: cancellation waits for each
+    // pending kernel request before its buffer/address is released.
+    drop(sessions);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    use windows::Win32::Foundation::GetHandleInformation;
+
+    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("neolinks-watch-{name}-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn handle_raw(session: &Session) -> usize {
+        session.dir.0 .0 as usize
+    }
+
+    fn handle_is_closed(raw: usize) -> bool {
+        let mut flags = 0u32;
+        unsafe { GetHandleInformation(HANDLE(raw as *mut _), &mut flags).is_err() }
+    }
+
+    fn ov_addr(session: &Session) -> usize {
+        (&session.ov as *const OVERLAPPED) as usize
+    }
+
+    fn wait_for_event(session: &Session) -> bool {
+        unsafe { WaitForSingleObject(session.io_event.0, 3000).0 == WAIT_OBJECT_0.0 }
+    }
 
     #[test]
     fn debouncer_coalesces_bursts_without_starving() {
@@ -319,5 +412,130 @@ mod tests {
         assert!(d.expired(t0 + Duration::from_millis(320), DEBOUNCE));
         d.reset();
         assert_eq!(d.remaining_ms(t0, DEBOUNCE), u32::MAX);
+    }
+
+    #[test]
+    fn failed_first_open_keeps_second_directory_waiting() {
+        let dir = TempDir::new("second");
+        let missing = dir.0.join("missing-directory");
+        assert!(Session::open(&missing).is_err());
+
+        let mut set = SessionSet::default();
+        set.switch(vec![missing, dir.0.clone()]);
+        assert_eq!(set.sessions.len(), 1);
+        let raw = handle_raw(&set.sessions[0]);
+        assert!(!handle_is_closed(raw));
+        let before = ov_addr(&set.sessions[0]);
+        set.rearm();
+        assert!(set.sessions[0].pending);
+        assert_eq!(ov_addr(&set.sessions[0]), before);
+
+        fs::write(dir.0.join("created.txt"), b"x").unwrap();
+        assert!(wait_for_event(&set.sessions[0]));
+        set.sessions[0].drain();
+        assert!(!set.sessions[0].pending);
+        assert!(set.sessions[0].buffer.iter().any(|&byte| byte != 0));
+    }
+
+    #[test]
+    fn removing_first_session_preserves_second_overlapped_address_and_event() {
+        let dir_a = TempDir::new("remove-a");
+        let dir_b = TempDir::new("remove-b");
+        let mut set = SessionSet::default();
+        set.switch(vec![dir_a.0.clone(), dir_b.0.clone()]);
+        assert_eq!(set.sessions.len(), 2);
+        set.rearm();
+        assert!(set.sessions.iter().all(|session| session.pending));
+
+        let old_addr = ov_addr(&set.sessions[0]);
+        let first_raw = handle_raw(&set.sessions[0]);
+        let second_addr = ov_addr(&set.sessions[1]);
+        let second_raw = handle_raw(&set.sessions[1]);
+        let first = set.sessions.remove(0);
+        assert_ne!(ov_addr(&set.sessions[0]), old_addr);
+        assert_eq!(ov_addr(&set.sessions[0]), second_addr);
+        assert_eq!(handle_raw(&set.sessions[0]), second_raw);
+
+        let started = Instant::now();
+        drop(first);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancelling the removed session must finish promptly"
+        );
+        assert!(handle_is_closed(first_raw));
+        assert!(ov_addr(&set.sessions[0]) == second_addr);
+        assert!(!handle_is_closed(second_raw));
+
+        fs::write(dir_b.0.join("after-removal.txt"), b"x").unwrap();
+        assert!(wait_for_event(&set.sessions[0]));
+        set.sessions[0].drain();
+        assert!(!set.sessions[0].pending);
+        assert!(set.sessions[0].buffer.iter().any(|&byte| byte != 0));
+    }
+
+    #[test]
+    fn broken_or_disconnected_directory_is_evicted_without_disturbing_peer() {
+        let dir_a = TempDir::new("broken-a");
+        let dir_b = TempDir::new("broken-b");
+        let mut broken = Session::open(&dir_a.0).unwrap();
+        let real_a = std::mem::replace(&mut broken.dir, OwnedHandle(HANDLE::default()));
+        drop(real_a);
+        assert!(!broken.issue());
+
+        let healthy = Session::open(&dir_b.0).unwrap();
+        let mut set = SessionSet::default();
+        set.sessions.push(Box::new(broken));
+        set.sessions.push(Box::new(healthy));
+        let addr_b = ov_addr(&set.sessions[1]);
+        set.rearm();
+        assert_eq!(set.sessions.len(), 1);
+        assert_eq!(ov_addr(&set.sessions[0]), addr_b);
+        assert!(set.sessions[0].pending);
+
+        fs::write(dir_b.0.join("peer.txt"), b"x").unwrap();
+        assert!(wait_for_event(&set.sessions[0]));
+        set.sessions[0].drain();
+        assert!(!set.sessions[0].pending);
+    }
+
+    #[test]
+    fn switching_directories_cancels_and_closes_the_old_session() {
+        let dir_a = TempDir::new("switch-a");
+        let dir_b = TempDir::new("switch-b");
+        let mut set = SessionSet::default();
+        set.switch(vec![dir_a.0.clone()]);
+        set.rearm();
+        let raw_a = handle_raw(&set.sessions[0]);
+        assert!(set.sessions[0].pending);
+
+        // The handle may be reused immediately by the next open, so verify
+        // cancellation/closing before opening the replacement directory.
+        set.clear();
+        assert!(handle_is_closed(raw_a));
+        set.watched.clear();
+        set.switch(vec![dir_b.0.clone()]);
+        assert_eq!(set.watched, vec![dir_b.0.clone()]);
+        assert_eq!(set.sessions.len(), 1);
+        set.rearm();
+        assert!(set.sessions[0].pending);
+
+        fs::write(dir_b.0.join("switched.txt"), b"x").unwrap();
+        assert!(wait_for_event(&set.sessions[0]));
+        set.sessions[0].drain();
+        assert!(!set.sessions[0].pending);
+    }
+
+    #[test]
+    fn watcher_drop_stops_worker_with_active_directory() {
+        let dir = TempDir::new("exit");
+        let watcher = DirectoryWatcher::new(HWND::default());
+        watcher.watch(std::slice::from_ref(&dir.0));
+        thread::sleep(Duration::from_millis(120));
+        let started = Instant::now();
+        drop(watcher);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "worker must cancel pending I/O and exit promptly"
+        );
     }
 }
